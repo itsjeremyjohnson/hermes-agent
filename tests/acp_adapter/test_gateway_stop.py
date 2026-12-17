@@ -145,3 +145,80 @@ async def test_refusal_names_the_cause_without_echoing_untrusted_model_input(rig
     assert error.value.code == -32602
     assert str(error.value) == "Model switch refused: model_resolution_failed"
     assert error.value.data == {"details": "model_resolution_failed"}
+
+
+@pytest.mark.asyncio
+async def test_stop_while_slash_is_pending_never_submits_the_returned_message(rig):
+    entered, resume = asyncio.Event(), asyncio.Event()
+    submitted = []
+
+    async def rpc(method, **params):
+        if method == "slash.exec":
+            entered.set()
+            await resume.wait()
+            return {"type": "send", "message": "prepared text"}
+        assert method == "prompt.submit"
+        submitted.append(params["text"])
+        return {"voice_stopped": True}
+
+    agent = rig(rpc)
+    turn = asyncio.create_task(agent.prompt([acp.text_block("/plan sample")], "s"))
+    agent.asked.append(turn)
+    await asyncio.wait_for(entered.wait(), 5)
+    await agent.cancel("s")
+    resume.set()
+
+    result = await asyncio.wait_for(turn, 5)
+    assert (submitted, result.stop_reason) == ([], "cancelled")
+
+
+@pytest.mark.asyncio
+async def test_stop_during_reconnect_cancels_the_original_unacknowledged_input(monkeypatch):
+    reconnecting, resume = asyncio.Event(), asyncio.Event()
+    submissions, cancelled = [], []
+
+    class Transport:
+        def __init__(self):
+            self.reader = asyncio.get_running_loop().create_future()
+            self.events = asyncio.Queue()
+
+        async def rpc(self, method, **params):
+            if method == "runtime.describe":
+                if submissions:
+                    reconnecting.set()
+                    await resume.wait()
+                return {"profile_id": str(agent._home)}
+            if method == "session.resume":
+                return {"messages": [], "prompts": [], "pending": []}
+            if method == "prompt.submit":
+                submissions.append(params["input_id"])
+                if len(submissions) == 1:
+                    self.reader.set_result(None)
+                    raise GatewayClientError("acknowledgement lost")
+                return {"admission_id": "original" if submissions[1] == submissions[0] else "duplicate"}
+            if method == "prompt.cancel":
+                cancelled.append(params["admission_id"])
+                await self.events.put(frame("message.complete", {"outcome": "cancelled"},
+                                            admission=params["admission_id"], seq=1))
+            return {}
+
+    @asynccontextmanager
+    async def connect():
+        yield Transport()
+
+    monkeypatch.setattr("acp_adapter.gateway_server.connect_gateway", connect)
+    agent = GatewayACPAgent()
+    agent._snapshots["s"] = {}
+    try:
+        with pytest.raises(acp.RequestError, match="acknowledgement lost"):
+            await agent.prompt([acp.text_block("sample")], "s")
+        retry = asyncio.create_task(agent.prompt([acp.text_block("sample")], "s"))
+        await asyncio.wait_for(reconnecting.wait(), 5)
+        await agent.cancel("s")
+        resume.set()
+        assert (await asyncio.wait_for(retry, 5)).stop_reason == "cancelled"
+        assert cancelled == ["original"]
+        assert submissions == [submissions[0]] * 2
+    finally:
+        resume.set()
+        await agent.aclose()
