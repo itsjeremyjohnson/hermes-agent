@@ -8,7 +8,7 @@ import logging
 import time
 from typing import Optional
 from tools.mcp_tool_errors import _is_method_not_found_error
-from tools.mcp_tool_schema import mcp_prefixed_tool_name
+from tools.mcp_tool_schema import _UTILITY_CAPABILITY_ATTRS, mcp_prefixed_tool_name
 from tools.mcp_tool_common import _core
 from tools import mcp_tool_registration as _registration
 
@@ -161,7 +161,12 @@ class MCPServerHealthMixin:
             # Remove only stale names first — no nuke-and-repave: live turns may hold tool-call
             # IDs pointing at existing handlers; in-place replacement avoids "not connected" races.
             # A tool the server stopped offering leaves every profile that registered it (owner and adopters).
-            vanished = old_tool_names - {mcp_prefixed_tool_name(self.name, tool.name) for tool in new_mcp_tools}
+            # tools/list says nothing about generated utilities. An adopter may enable them
+            # even if the owner does not. A previous native tool can shadow a utility name.
+            previous_native = {mcp_prefixed_tool_name(self.name, tool.name) for tool in self._tools}
+            utilities = {mcp_prefixed_tool_name(self.name, key) for key in _UTILITY_CAPABILITY_ATTRS}
+            offered = {mcp_prefixed_tool_name(self.name, tool.name) for tool in new_mcp_tools}
+            vanished = old_tool_names - offered - (utilities - previous_native)
             _registration._deregister_mcp_tools_in_recorded_scopes(self, vanished)
             # Re-register; a raw name can become ambiguous after normalization without changing
             # its normalized name, so also drop old entries the final registration no longer owns.
@@ -176,7 +181,7 @@ class MCPServerHealthMixin:
             _registration._deregister_mcp_tools_in_recorded_scopes(self, unregistered & policy_allowed)
             still_adopted = _registration._deregister_mcp_tools_in_owner_scope(self, unregistered - policy_allowed)
             self._registered_tool_names = sorted(set(registered_names) | still_adopted)
-            new_tool_names = set(registered_names)
+            new_tool_names = set(self._registered_tool_names)
             changes = [f"{label}: {', '.join(sorted(names))}" for label, names in
                        (("added", new_tool_names - old_tool_names), ("removed", old_tool_names - new_tool_names)) if names]
             if changes:

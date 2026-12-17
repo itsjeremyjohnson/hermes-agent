@@ -8,27 +8,12 @@ import logging
 import time
 from dataclasses import dataclass
 from typing import Optional
-from urllib.parse import urlsplit, urlunsplit
 from tools.mcp_tool_common import _core, _get_lifecycle_seconds, _jittered, _rate_limit_grace_active, _resolve_tool_timeout
 from tools import mcp_tool_errors as _errors
 from tools import mcp_tool_registration as _registration
 from tools import mcp_tool_sampling as _sampling
 
 logger = logging.getLogger("tools.mcp_tool")
-
-
-def _keepalive_failure_detail(exc: BaseException, rejection: dict) -> str:
-    """``str(root cause)`` of a failed keepalive probe. When the SDK folded an HTTP rejection into its
-    opaque -32603, the status the recorder hook saw during the probe is appended (e.g. a 429 that
-    otherwise reads only "Server returned an error response"). That text is a mark_suspect reason and a
-    WARNING on every failed probe, so the appended URL drops its query and userinfo and the body is never
-    shown: the recorder truncates it, and a cut inside a quoted credential defeats the redactors. A
-    non-opaque error is returned unchanged."""
-    if rejection:
-        parts = urlsplit(rejection["url"])
-        rejection = {**rejection, "body": "",
-                     "url": urlunsplit((parts.scheme, parts.netloc.rpartition("@")[2], parts.path, "", ""))}
-    return _errors._describe_http_failure(exc, rejection)
 
 
 @dataclass
@@ -155,7 +140,7 @@ class MCPServerRunMixin:
                             await self._keepalive_probe()
                     except Exception as exc:
                         root = _errors._unwrap_exception_group(exc)
-                        detail = _keepalive_failure_detail(exc, self._http_rejection)
+                        detail = _errors._describe_http_failure(exc, self._http_rejection)
                         logger.warning("MCP server '%s' keepalive failed, triggering reconnect (state: connected → "
                                        "degraded): %s: %s", self.name, type(root).__name__, detail)
                         self.mark_suspect(f"keepalive failed: {type(root).__name__}: {detail}")

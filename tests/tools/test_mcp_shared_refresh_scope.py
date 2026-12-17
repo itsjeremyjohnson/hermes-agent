@@ -41,8 +41,12 @@ async def call_tool(ctx, params):
     return types.CallToolResult(content=[types.TextContent(type="text", text=params.name)])
 
 
+async def list_resources(ctx, params):
+    return types.ListResourcesResult(resources=[])
+
+
 async def main():
-    server = Server("fake", on_list_tools=list_tools, on_call_tool=call_tool)
+    server = Server("fake", on_list_tools=list_tools, on_call_tool=call_tool, on_list_resources=list_resources)
     async with stdio_server() as (read, write):
         await server.run(read, write, server.create_initialization_options())
 
@@ -141,3 +145,31 @@ def test_refresh_collision_removes_the_ambiguous_name_from_every_profile(homes):
         time.sleep(0.05)
 
     assert (_in(pair["a"], _offered), _in(pair["b"], _offered)) == ({"read", "write", "extra", "drop"},) * 2
+
+
+def test_refresh_keeps_adopter_resource_tools_when_owner_disables_resources(homes):
+    from model_tools import handle_function_call
+    from tests.waiting import wait_until
+    from tools.mcp_tool_lifecycle import shutdown_mcp_servers
+
+    from tools.mcp_tool_common import _core
+
+    pair, server = homes
+    enabled = {"resources": True, "prompts": False}
+    _in(pair["a"], _register(server, enabled))
+    _in(pair["b"], _register(server, enabled))
+    assert len(_core._servers) == 1
+    _in(pair["a"], _register(server, NO_UTILITIES))
+    resources = {"list_resources", "read_resource"}
+    assert _in(pair["a"], _offered) == set(ALL)
+    assert _in(pair["b"], _offered) == set(ALL) | resources
+
+    _in(pair["a"], lambda: handle_function_call("mcp__docs__drop", {"names": ["extra"]}, task_id="refresh"))
+    wait_until(lambda: "extra" not in _in(pair["b"], _offered), timeout=20)
+    assert _in(pair["a"], _offered) == set(ALL) - {"extra"}
+    assert _in(pair["b"], _offered) == (set(ALL) - {"extra"}) | resources
+
+    _in(pair["b"], _register(server, NO_UTILITIES))
+    assert _in(pair["b"], _offered) == set(ALL) - {"extra"}
+    shutdown_mcp_servers()
+    assert _in(pair["b"], _offered) == set()

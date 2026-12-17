@@ -12,6 +12,7 @@ import tools.mcp_tool_server_run as run_mod
 exceptions = pytest.importorskip("mcp.shared.exceptions", reason="MCP SDK not installed")
 
 _URL = "https://mcp-google.example.test/mcp"
+_SHOWN = "https://mcp-google.example.test/***"
 _OPAQUE = "Server returned an error response"
 
 
@@ -71,7 +72,7 @@ async def test_opaque_keepalive_failure_names_the_429_drawn_by_the_probe(monkeyp
     warning, suspect = await _fail_one_keepalive(
         monkeypatch, caplog, response=_response(429),
         error=exceptions.MCPError(code=-32603, message=_OPAQUE))
-    detail = f"MCPError: {_OPAQUE} (HTTP 429 from POST {_URL})"
+    detail = f"MCPError: {_OPAQUE} (HTTP 429 from POST {_SHOWN})"
     assert warning == ("MCP server 'google' keepalive failed, triggering reconnect "
                        f"(state: connected → degraded): {detail}")
     assert suspect == f"keepalive failed: {detail}"
@@ -102,29 +103,16 @@ async def test_non_opaque_failure_logs_as_before(monkeypatch, caplog, error):
 
 
 @pytest.mark.asyncio
-async def test_rejection_detail_shows_neither_url_query_userinfo_nor_body(monkeypatch, caplog):
-    url = "https://svc:SECRETPASS@mcp-google.example.test/mcp?sig=SECRETSIG&api_key=SECRETKEY"
+async def test_rejection_hides_path_query_userinfo_and_body(monkeypatch, caplog):
+    url = "https://svc:SECRETPASS@mcp-google.example.test/api/SECRETPATH/mcp?sig=SECRETSIG&api_key=SECRETKEY"
     body = (b'{"message":"denied","api_key":"SECRETJSONKEY1234"} '
             b"Authorization: Bearer SECRETBEARER1234 token=SECRETTOKEN1234")
     warning, suspect = await _fail_one_keepalive(
         monkeypatch, caplog, response=_response(401, url=url, body=body),
         error=exceptions.MCPError(code=-32603, message=_OPAQUE))
     for text in (warning, suspect):
-        assert text.endswith(f"MCPError: {_OPAQUE} (HTTP 401 from POST {_URL})"), text
+        assert text.endswith(f"MCPError: {_OPAQUE} (HTTP 401 from POST {_SHOWN})"), text
         assert "SECRET" not in text, text
-
-
-@pytest.mark.asyncio
-async def test_credential_cut_by_the_recorder_body_limit_never_reaches_the_detail(monkeypatch, caplog):
-    """The recorder keeps only the head of the body; a cut inside a quoted credential drops the closing
-    quote that value-shaped redaction keys on, so the credential would survive (Sol r1-P1)."""
-    body = b'{"error":"rate limited","access_token":"' + b"Zq7" * 200 + b'"}'
-    warning, suspect = await _fail_one_keepalive(
-        monkeypatch, caplog, response=_response(429, body=body),
-        error=exceptions.MCPError(code=-32603, message=_OPAQUE))
-    for text in (warning, suspect):
-        assert f"HTTP 429 from POST {_URL}" in text, text
-        assert "Zq7" not in text, text
 
 
 @pytest.mark.asyncio

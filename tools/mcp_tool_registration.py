@@ -655,13 +655,19 @@ def _register_connected_into_current_scope(servers: dict) -> int:
         with _core._lock:
             _core._server_tool_scopes.setdefault(key, set()).add(scope)
         _record_scope_trust(name, config, scope)
-        if registry.get_tool_names_for_toolset(f"mcp-{name}"):
-            continue
+        current = set(registry.get_tool_names_for_toolset(f"mcp-{name}"))
         candidates = _tool_candidates(name, server._tools, _make_tool_filter(name, config), server.tool_timeout)
         candidates += _utility_candidates(
             name, _select_utility_schemas(name, server, config), server.tool_timeout)
+        selected = _resolve_name_collisions(name, candidates)
+        expected = {candidate.registry_name for candidate in selected}
+        if current == expected:
+            continue
+        # A changed adopter policy must not revoke the owner's tools or keep a stale grant.
+        for tool_name in current - expected:
+            registry.deregister(tool_name, scope=scope)
         names = _register_candidates(
-            name, _resolve_name_collisions(name, candidates),
+            name, selected,
             check_fn=_make_check_fn(name), scope=lambda: scope, lazy=False, key=key,
             execution_timeout=config.get("timeout"))
         if names:

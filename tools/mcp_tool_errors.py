@@ -10,7 +10,7 @@ import logging
 import os
 import re
 from typing import Any, List, Optional
-from urllib.parse import urlparse, urlsplit, urlunsplit
+from urllib.parse import urlparse, urlsplit
 from tools.mcp_tool_common import _exc_str, _sanitize_error, _core
 from tools.mcp_tool_node_abi import NodeAbiMismatchError
 
@@ -100,9 +100,8 @@ def _make_http_rejection_recorder(sink: dict):
     async def _record(response):
         if response.status_code < 400:
             return
-        parts = urlsplit(str(response.request.url))
-        clean_url = urlunsplit((parts.scheme, parts.netloc.rpartition("@")[2], parts.path, "", ""))
-        sink.update(status=response.status_code, method=response.request.method, url=clean_url)
+        sink.update(status=response.status_code, method=response.request.method,
+                    url=_safe_url(str(response.request.url)))
 
     return _record
 
@@ -111,7 +110,7 @@ def _describe_http_failure(exc: BaseException, rejection: dict) -> str:
     """``str(root cause)`` of a Streamable HTTP connect failure; when that root is the SDK's opaque
     ``-32603 Server returned an error response`` and the recorder saw the rejection, the HTTP status,
     request method and URL are appended so the message names what the server rejected. The text reaches
-    errors and log files, so the URL loses its userinfo, query and fragment, and no response body is
+    errors and log files, so only the recorder’s sanitized URL is used and no response body is
     shown: a body head cut inside a quoted credential escapes the log redactors."""
     root = _unwrap_exception_group(exc)
     text = str(root)
@@ -119,9 +118,7 @@ def _describe_http_failure(exc: BaseException, rejection: dict) -> str:
               and "server returned an error response" in text.lower())
     if not (opaque and rejection):
         return text
-    parts = urlsplit(rejection["url"])
-    url = urlunsplit((parts.scheme, parts.netloc.rpartition("@")[2], parts.path, "", ""))
-    detail = f"HTTP {rejection['status']} from {rejection['method']} {url}"
+    detail = f"HTTP {rejection['status']} from {rejection['method']} {rejection['url']}"
     return f"{text} ({detail})"
 
 
@@ -193,8 +190,7 @@ def _safe_url(url: Any) -> str:
     ``/api/mcp/s/<secret>/mcp``), and userinfo, query and fragment are dropped. It fails closed to
     ``<redacted-url>`` when it cannot be sure what the parse means: no ``scheme://``, a scheme the validator
     does not accept (``_REMOTE_SCHEMES``), a parse error, an ``@`` other than one userinfo separator inside the
-    authority (a raw ``?``, ``#`` or ``/`` before it moves the split), or a host or port that is not clean
-   ."""
+    authority (a raw ``?``, ``#`` or ``/`` before it moves the split), or a host or port that is not clean."""
     if not isinstance(url, str):
         return _REDACTED_URL
     raw_scheme, sep, _ = url.strip().partition("://")
