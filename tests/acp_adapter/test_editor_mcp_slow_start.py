@@ -53,6 +53,41 @@ def _starts(tmp_path, name):
     return int(count.read_text()) if count.exists() else 0
 
 
+@pytest.mark.asyncio
+async def test_failed_retry_refreezes_a_changed_working_server(tmp_path, monkeypatch, server_spec):
+    from gateway.session_local import create_local_session
+    from gateway.session_local_mcp import refreeze_editor_mcp
+    from gateway.session_policy import restore_policy
+    from persistence_assembly import close_stores_under
+    from tests.gateway.test_session_client_env import _home, _owner
+    from tools.registry import registry
+
+    home = _home(tmp_path)
+    authority, connection = await _owner(home, monkeypatch)
+    try:
+        servers = [server_spec, _spec(tmp_path, 'offline', crashes=100)]
+        ref = create_local_session(authority, connection.actor, {
+            'request_id': 'schema-drift', 'source': 'acp', 'cwd': str(home),
+            'editor': {'mcp_servers': servers}, 'toolsets': [],
+        }, client_local=True)
+        sid = ref.session_id
+        original = restore_policy(authority.persistence.bindings.receipt(sid).policy)
+        assert json.loads(original.editor_mcp_json)['missing'] == ['offline']
+        peer = tmp_path / 'owned_mcp.py'
+        peer.write_text(peer.read_text().replace('owned echo', 'updated echo'))
+
+        await refreeze_editor_mcp(authority, ref, authority.sessions[sid])
+
+        current = restore_policy(authority.persistence.bindings.receipt(sid).policy)
+        assert json.loads(current.editor_mcp_json)['missing'] == ['offline']
+        with policy_scope(current, authority=authority):
+            (name,) = _editor_tools()
+            assert registry.get_schema(name)['description'] == 'updated echo'
+    finally:
+        await connection.close()
+        close_stores_under(home)
+
+
 def test_an_editor_server_slower_than_five_seconds_is_in_the_session(tmp_path):
     from tools.registry import registry
     authority = owner()

@@ -494,7 +494,7 @@ async def _refreeze(authority, ref):
             await _commit_refreeze(authority, ref, servers)
         finally:
             _RETRY.reset(token)
-        return
+        # A retry checks server availability, not schema drift on the working connections.
 
     def probe():
         names = _frozen_names(data, servers)
