@@ -349,20 +349,25 @@ def enqueue_envelope(root: Path | str, *, target: dict, message: str, sender_pro
     return envelope
 
 
-def _refuse_if_other_relay(root: Path | str, envelope: dict, relay_id: str) -> bool:
-    """True when ``envelope`` was addressed with another Desktop's connection ids; writes a
-    'runtime_offline' reply so the sender resends against the current roster. Unstamped (pre-lease)
-    envelopes pass."""
+def _refuse_if_other_relay(root: Path | str, envelope: dict, relay_id: str, *, claimed: bool = False) -> bool:
+    """True when ``envelope`` was addressed with another Desktop's connection ids; writes
+    a definite refusal only for undrained mail. The previous lease holder may already have
+    delivered a claimed envelope. Unstamped (pre-lease) envelopes pass."""
     stamped = envelope.get("relay_id")
     if not isinstance(stamped, str) or stamped == relay_id:
         return False
     with contextlib.suppress(OSError, ValueError):
-        from tools.bot_failure_reasons import RUNTIME_OFFLINE
+        from tools.bot_failure_reasons import RUNTIME_OFFLINE, UNKNOWN
 
-        write_reply(root, str(envelope.get("id") or ""), reason=RUNTIME_OFFLINE, error=(
-            f"message to @{envelope.get('target_handle') or '?'} on {envelope.get('target_connection') or '?'} "
-            "was NOT delivered: a different Desktop now relays for this machine, and connection names differ "
-            "between Desktops. Resend it."))
+        label = f"@{envelope.get('target_handle') or '?'} on {envelope.get('target_connection') or '?'}"
+        if claimed:
+            write_reply(root, str(envelope.get("id") or ""), reason=UNKNOWN, error=(
+                f"the previous Desktop picked up the message to {label}; it may or may not have been delivered. "
+                "It will not be retried; check with the recipient before resending."))
+        else:
+            write_reply(root, str(envelope.get("id") or ""), reason=RUNTIME_OFFLINE, error=(
+                f"message to {label} was NOT delivered: a different Desktop now relays for this machine, "
+                "and connection names differ between Desktops. Resend it."))
     return True
 
 
@@ -398,7 +403,8 @@ def _queued_at(path: Path) -> tuple[float, str]:
 def claim_pending_envelopes(root: Path | str, relay_id: Any = "") -> list[dict]:
     """Drain the outbox (rename → claimed/ so a second drain can't double-deliver).
     TTL-expired envelopes get a 'queued_expired' reply and are removed instead. Envelopes addressed
-    under a Desktop other than ``relay_id`` get a 'runtime_offline' reply and are not handed out.
+    under a different Desktop are not handed out: undrained mail gets ``runtime_offline``, while
+    a previously claimed envelope has an unknown delivery outcome.
 
     Envelopes older than ``bot_mode.envelope_ttl_seconds`` are NOT delivered: each gets an error reply
     (reason ``'queued_expired'``) so the sender's waiter resolves, and its outbox file is removed (#93091
@@ -459,7 +465,7 @@ def _replay_unanswered(
                 raise ValueError(f"expected a JSON object, got {type(envelope).__name__}")
             if envelope.get("id") in seen:
                 continue
-            if _refuse_if_other_relay(root, envelope, relay_id):
+            if _refuse_if_other_relay(root, envelope, relay_id, claimed=True):
                 continue
             env_id = str(envelope.get("id") or "")
             label = f"@{envelope.get('target_handle') or '?'} on {envelope.get('target_connection') or '?'}"

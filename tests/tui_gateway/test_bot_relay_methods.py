@@ -73,7 +73,7 @@ def test_one_desktop_at_a_time_syncs_and_drains_a_gateway(home, monkeypatch):
     """Each Desktop labels roster rows with its own connection ids, so two Desktops rewriting one
     gateway's roster relabelled every row each minute and either could drain an envelope addressed
     in the other's ids. The lease holder keeps the gateway; another Desktop is refused until
-    the lease goes stale, and envelopes addressed under the old holder are refused, not delivered."""
+    the lease goes stale. Only never-drained envelopes are known not to have been delivered."""
     # Through the dispatcher: its wire contract rejects params it does not declare, relay_id included.
     def rpc(method):
         return lambda rid, params: srv.handle_request({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
@@ -89,10 +89,16 @@ def test_one_desktop_at_a_time_syncs_and_drains_a_gateway(home, monkeypatch):
 
     target = bot_relay.read_remote_roster(home)[0]
     env = bot_relay.enqueue_envelope(home, target=target, message="m", sender_profile="w", sender_handle="w")
+    claimed = _result(drain(10, {"relay_id": "desk-a"}))["envelopes"]
+    assert [entry["id"] for entry in claimed] == [env["id"]]
+    queued = bot_relay.enqueue_envelope(home, target=target, message="queued", sender_profile="w", sender_handle="w")
     later = time.time() + bot_relay.RELAY_LEASE_STALE_SECONDS + 1
     monkeypatch.setattr(bot_relay.time, "time", lambda: later)
     assert _result(drain(5, {"relay_id": "desk-b"}))["envelopes"] == []
     reply = json.loads((bot_relay.relay_root(home) / bot_relay.REPLIES_DIR / f"{env['id']}.json").read_text())
+    assert reply["reason"] == "unknown" and "check with the recipient before resending" in reply["error"]
+    queued_reply = bot_relay.relay_root(home) / bot_relay.REPLIES_DIR / f"{queued['id']}.json"
+    reply = json.loads(queued_reply.read_text())
     assert reply["reason"] == "runtime_offline" and "NOT delivered" in reply["error"]
     assert drain(6, {"relay_id": "desk-a"})["error"]["data"]["reason"] == "relay_not_owner"
 

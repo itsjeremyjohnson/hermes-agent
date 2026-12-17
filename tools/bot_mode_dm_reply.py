@@ -1,8 +1,8 @@
-"""Exactly-once reply delivery for ``message_agent`` runners that outlive their sender.
+"""Durable reply delivery for non-push ``message_agent`` runners that outlive their sender.
 
 A ``message_agent`` runner is a background process tracked in the SENDER's in-memory
-ProcessRegistry, and its stdout is the completion notification that carries the teammate's
-reply. A one-shot sender (``hermes chat -Q``: the cron Bot Chat lane) lingers at most
+ProcessRegistry, and its stdout carries the teammate's reply.
+A non-push one-shot sender (``hermes chat -Q``: the cron Bot Chat lane) lingers at most
 ``terminal.oneshot_completion_wait_seconds`` and then exits, so a reply that lands later had
 no consumer: no notification, no result file, no transcript row. The
 runner survives its sender (``start_new_session``); only the pipe that carried its reply dies.

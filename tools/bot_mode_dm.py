@@ -873,6 +873,18 @@ def _with_target_state(result: dict, record: dict, label: str) -> dict:
     return result
 
 
+def _needs_reply_record() -> bool:
+    """Only poll-only runners need a fallback to the sender's transcript."""
+    from agent.delegation_context import is_delegated_child_context
+    from gateway.session_context import async_delivery_supported
+    from tools.environments.sandbox_scope import hosted_scope
+    from tools.terminal_tool_background import in_acp_turn
+
+    # Match the terminal's notification decision before choosing the command and its lifetime.
+    return (not async_delivery_supported() or in_acp_turn() or hosted_scope() is not None
+            or is_delegated_child_context())
+
+
 def _spawn_delivery(command: str, label: str, *, dm_file: Optional[str] = None, delivery_id: Optional[str] = None,
                     task_id: Optional[str], agent: Any, wake: Any = "notify",
                     completion_chars: int = REPLY_COMPLETION_CHARS) -> str:
@@ -895,7 +907,7 @@ def _spawn_delivery(command: str, label: str, *, dm_file: Optional[str] = None, 
 
         persistence = getattr(agent, "persistence", None)
         session_id = getattr(agent, "session_id", None)
-        if wake != "none" and persistence is not None and session_id:
+        if wake != "none" and persistence is not None and session_id and _needs_reply_record():
             db_path = Path(persistence.scope.profile_dir) / "state.db"
             reply_record = new_record_path(_dm_dir())
             prefix = [sys.executable, str(Path(__file__).resolve()), "--reply-record", reply_record]

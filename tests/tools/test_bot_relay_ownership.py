@@ -52,7 +52,10 @@ def test_claimed_replay_is_refused_after_another_desktop_takes_over(home, monkey
     drained_b = rpc("bot_relay.outbox.drain", relay_id="desktop-B")["result"]["envelopes"]
     assert drained_b == []
     reply = json.loads((bot_relay.relay_root(home) / bot_relay.REPLIES_DIR / f"{envelope['id']}.json").read_text())
-    assert reply["reason"] == "runtime_offline"
+    assert reply["reason"] == "unknown"
+    assert "may or may not have been delivered" in reply["error"]
+    assert "check with the recipient before resending" in reply["error"]
+    assert "NOT delivered" not in reply["error"]
 
 
 def test_bom_encoded_lease_still_fences_other_desktops(home):

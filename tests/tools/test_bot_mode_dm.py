@@ -1307,6 +1307,19 @@ def test_settled_live_wait_unlinks_the_intent_but_a_pending_one_keeps_it(tmp_pat
     assert not dm_file.exists(), "the dm .txt holds the same plaintext as the settled intent"
 
 
+def test_push_sender_keeps_the_normal_background_runner(tmp_path, monkeypatch):
+    calls = _capture_spawn(monkeypatch)
+    agent = SimpleNamespace(session_id="sample", persistence=SimpleNamespace(scope=SimpleNamespace(profile_dir=tmp_path)))
+    receipt = json.loads(bot_mode_dm._spawn_delivery("sample-runner", "worker", task_id="sample", agent=agent))
+
+    assert receipt["reply_delivery"] == "notification"
+    runner, = calls
+    assert runner["command"] == "sample-runner"
+    assert runner["notify_on_complete"] is True
+    assert not runner.get("persist_on_release")
+    assert not runner.get("_private_background_output")
+
+
 def test_pending_approval_spawn_names_the_approval_and_reclaims_the_dm_file(tmp_path, monkeypatch):
     """terminal_tool's approval gate answers pending_approval with an EMPTY error and no session_id;
     a local delivery must say the runner needs approval (nothing was sent), not blame the spawn."""
