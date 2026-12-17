@@ -288,3 +288,30 @@ def test_batch_containment_and_failure_continuation(tmp_path, monkeypatch, caplo
         _cleanup_launched_dm_files(launched)
         db.close()
         bot_mode_probe._reset_cache_for_tests()
+
+
+def test_batch_counts_recipient_refusals_in_comma_targets(tmp_path, monkeypatch):
+    from agent.bot_chain import admit_send, on_turn_start
+    from agent.turn_author import bot_author_id
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    home = _managed_home(tmp_path, teammates=("researcher", "coder"))
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    manager = _FakeAgent(home)
+    manager.session_id = "batch-duplicate"
+    manager._bot_mode_manager = True
+    on_turn_start(manager, {"id": "bot:coordinator", "is_bot": True}, None)
+    body = "Summarize the sample."
+    admit_send(manager, [bot_author_id("researcher"), bot_author_id("coder")], body)
+    launched = _capture_spawn(monkeypatch)
+    try:
+        receipt = json.loads(INLINE_TOOL_EXECUTORS["message_agent"](
+            manager, {"assignments": [{"target": "researcher,coder", "message": body}]},
+            InlineToolContext(effective_task_id="batch-duplicate"),
+        ))
+        outcomes = receipt["results"][0]["result"]["fan_out"]
+        assert not launched and len(outcomes) == 2 and all(row.get("error") for row in outcomes)
+        assert (receipt["status"], receipt["sent"]) == ("failed", 0)
+    finally:
+        on_turn_start(manager, None, None)
+        bot_mode_probe._reset_cache_for_tests()

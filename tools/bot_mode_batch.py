@@ -84,13 +84,14 @@ def dispatch_batch(assignments: Any, *, mixed_form: bool,
             logger.warning("Batch acknowledgement unavailable at index %s (%s)", index, type(exc).__name__)
             result = {"status": "unknown", "error": "Dispatch acknowledgement unavailable; check recipient before retrying."}
         results.append({"index": index, "target": assignment["target"], "result": result})
-    # A live owner can claim or finish the delivery before returning its acknowledgement.
-    sent = sum(entry["result"].get("status") in ("queued", "claimed", "settled") for entry in results)
-    if sent == len(results):
+    # A fan-out can have a queued waiter even when every recipient refused.
+    outcomes = [_assignment_outcome(entry["result"]) for entry in results]
+    sent = sum(outcome in {"sent", "partial"} for outcome in outcomes)
+    if all(outcome == "sent" for outcome in outcomes):
         status = "sent"
     elif sent:
         status = "partial"
-    elif any(entry["result"].get("status") in {"unknown", "ambiguous"} for entry in results):
+    elif "unknown" in outcomes:
         status = "unknown"
     else:
         status = "failed"
@@ -100,3 +101,13 @@ def dispatch_batch(assignments: Any, *, mixed_form: bool,
         "results": results,
         "detail": "Dispatch complete, not worker completion. Follow each receipt's reply instructions. Entries with notification_error will not wake you; inspect their outcome without resending. For reply_delivery=poll, follow the wait instruction. Do not resend successful or ambiguous entries.",
     })
+
+
+def _assignment_outcome(receipt: dict) -> str:
+    targets = receipt.get("fan_out") or [receipt]
+    accepted = sum(target.get("status") in ("queued", "claimed", "settled") for target in targets)
+    if accepted:
+        return "sent" if accepted == len(targets) else "partial"
+    if any(target.get("status") in ("unknown", "ambiguous") for target in targets):
+        return "unknown"
+    return "failed"
