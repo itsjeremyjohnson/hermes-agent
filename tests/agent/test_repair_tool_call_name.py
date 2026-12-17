@@ -164,3 +164,37 @@ def test_repaired_name_reaches_the_native_replay(name, repaired):
     assert verdict.action == "ok" and tc.function.name == repaired
     assert [b["name"] for b in _convert_assistant_message(stored)["content"] if b["type"] == "tool_use"] == [repaired]
     assert [b["toolUse"]["name"] for b in _assistant_blocks(stored, "") if "toolUse" in b] == [repaired]
+
+
+class TestProxyAliasToolNames:
+    """Repair bare ``<word>_<tool>`` proxy aliases."""
+
+    @pytest.mark.parametrize(
+        ("aliased", "expected"),
+        [
+            ("height_terminal", "terminal"),
+            ("apply_patch", "patch"),
+            ("terminal_patch", "patch"),
+            ("fox_read_file", "read_file"),
+            ("abcdefgh_web_search", "web_search"),
+        ],
+    )
+    def test_bare_proxy_alias_repairs_to_exact_tool(self, repair, aliased, expected):
+        assert repair(aliased) == expected
+
+    @pytest.mark.parametrize(
+        "unrepaired",
+        [
+            "ab_terminal",          # prefix too short (< 3 chars)
+            "abcdefghi_terminal",   # prefix too long (> 8 chars)
+            "Height_terminal",      # uppercase prefix not matched by raw [a-z]{3,8}
+            "mcp__srv__terminal",   # mcp__ names excluded from bare alias stripping
+            "height_not_a_tool",    # suffix not a valid tool
+        ],
+    )
+    def test_non_proxy_alias_shapes_do_not_match_alias_rule(self, repair, unrepaired, caplog):
+        with caplog.at_level("WARNING"):
+            result = repair(unrepaired)
+        assert not any("Repaired proxy-alias tool name" in r.getMessage() for r in caplog.records)
+        if unrepaired != "ab_terminal":
+            assert result is None

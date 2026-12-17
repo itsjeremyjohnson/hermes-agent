@@ -7,6 +7,7 @@ or a temp file (local). Cohesive pieces live in sibling modules (``base_output``
 ``base_session_env``, ``base_wait``, ``path_utils``).
 """
 
+import contextlib
 import contextvars
 import hashlib
 import logging
@@ -677,6 +678,10 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         except (ProcessLookupError, PermissionError, OSError):
             pass
 
+    def _release_spawned(self, proc: ProcessHandle) -> None:
+        """Finish a spawned command's bookkeeping when no wait ran; subclasses that own resources
+        per command (the local backend's process group and secret reader) override it."""
+
     def _force_kill_process(self, proc: ProcessHandle):
         """Kill without waiting, for a host that hard-exits next. Subclasses kill the whole tree."""
         self._kill_process(proc)
@@ -798,6 +803,9 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         parent_activity_cb = get_activity_callback()
         proc_holder: list = []
         output_holder: list = []
+        # the backstop can fire before the spawn returns; the worker then kills
+        # the command itself as soon as it exists, instead of waiting out its own timeout.
+        backstop = {"fired": False, "lock": threading.Lock()}
 
         def _spawn_and_wait() -> dict:
             if parent_activity_cb is not None:
@@ -809,7 +817,9 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
                 spawned = self._run_bash(wrapped, login=login, timeout=effective_timeout, stdin_data=effective_stdin)
             finally:
                 fenced = _leave_foreground_spawn(self, spawned)
-            proc_holder.append(spawned)
+            with backstop["lock"]:
+                proc_holder.append(spawned)
+                abandoned = backstop["fired"]
             if fenced:  # the hard-exit kill may have stopped waiting for us before we registered
                 self._force_kill_process(spawned)
             # The fallback line leads the stream; pulled out before capture so truncation can't cut it.
@@ -817,6 +827,14 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
                 spawned, bounded_capture, control_marker=self._cwd_fallback_marker if allow_cwd_fallback else "")
             output_holder.append(output)
             try:
+                if abandoned:  # the caller already returned the timeout; nothing waits for this result
+                    try:
+                        self._kill_spawned_tree(spawned)
+                        with contextlib.suppress(Exception):
+                            spawned.stdout.close()
+                    finally:
+                        self._release_spawned(spawned)
+                    return {"output": "", "returncode": 124}
                 return self._wait_for_process(
                     spawned, timeout=effective_timeout, bounded_capture=bounded_capture,
                     watch_interrupt_tid=parent_tid, output=output,
@@ -826,8 +844,11 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
                     _live_foreground.pop(id(spawned), None)
 
         def _on_timeout() -> None:
-            if proc_holder:
-                self._kill_spawned_tree(proc_holder[0])
+            with backstop["lock"]:
+                backstop["fired"] = True
+                spawned = proc_holder[0] if proc_holder else None
+            if spawned is not None:
+                self._kill_spawned_tree(spawned)
 
         # Hard wall-clock backstop: ``_wait_for_process`` polls to ``effective_timeout`` on the
         # tool thread; if that is the event-loop thread, or the wait never returns (Windows

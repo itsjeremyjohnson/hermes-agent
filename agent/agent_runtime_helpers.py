@@ -2134,8 +2134,8 @@ def invoke_tool(agent, function_name: str, function_args: dict, effective_task_i
 
 def repair_tool_call(agent, tool_name: str) -> str | None:
     """Repair a mismatched tool name (case, separators, CamelCase, ``_tool`` suffixes twice so
-    ``TodoTool_tool`` reduces fully, then fuzzy match) before aborting. Returns the repaired
-    name if in valid_tool_names, else None."""
+    ``TodoTool_tool`` reduces fully, a proxy-alias word prefix, then fuzzy match) before aborting.
+    Returns the repaired name if in valid_tool_names, else None."""
     from difflib import get_close_matches
     if not tool_name:
         return None
@@ -2178,6 +2178,14 @@ def repair_tool_call(agent, tool_name: str) -> str | None:
     for c in cands:
         if c and c in agent.valid_tool_names:
             return c
+    # A proxy can leave a short alias before a bare tool name. Only accept
+    # 3-8 lowercase letters, matched on the raw name because the proxy emits lowercase, and the rest must be
+    # exactly a valid tool. Shape, not BIP-39 membership: a verb prefix (``apply_patch``) and a prefix word
+    # that is itself a tool (``terminal_patch``) both repair to ``patch`` by the same exact-wrap rule.
+    alias = None if tool_name.startswith("mcp__") else re.fullmatch(r"[a-z]{3,8}_(.+)", tool_name)
+    if alias and alias.group(1) in agent.valid_tool_names:
+        logger.warning("Repaired proxy-alias tool name %r -> %r", tool_name, alias.group(1))
+        return alias.group(1)
     matches = get_close_matches(lowered, agent.valid_tool_names, n=1, cutoff=0.7)
     return matches[0] if matches else None
 

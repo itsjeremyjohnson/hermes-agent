@@ -1027,6 +1027,119 @@ def _sweep_escaped_descendants(descendants: list, pgid: int) -> None:
             continue
 
 
+def _call_running(process) -> bool:
+    """Alive and not a zombie; psutil's handle compares create time, so a recycled PID is not ours."""
+    try:
+        import psutil
+        return process.is_running() and process.status() != psutil.STATUS_ZOMBIE
+    except Exception:
+        return False
+
+
+def _call_processes(root, pgid: int, known: dict, *, by_session: bool) -> dict:
+    """Every live process a timed-out command started, by PID. A ``setpgid``
+    child (GNU ``timeout``) leaves the group but not the session the command leads, so a session
+    scan finds it even after its parent died. A ``setsid`` child leaves the session too, so only
+    its ancestry finds it: the descendants of the wrapper and of every process already known.
+    Empty without psutil; the group signals still run. POSIX-only (see _IS_WINDOWS gate in caller)."""
+    try:
+        import psutil
+    except Exception:
+        return {}
+    own, by_parent, found = os.getpid(), {}, {pid: p for pid, p in known.items() if _call_running(p)}
+    try:
+        for process in psutil.process_iter(["ppid"]):  # one scan: per-member children() rescans /proc each time
+            if process.pid == own:
+                continue
+            by_parent.setdefault(process.info["ppid"], []).append(process)
+            # A process with pid == pgid that is not the wrapper is a recycled PID, never ours.
+            if by_session and process.pid not in found and process.pid != pgid:
+                with contextlib.suppress(OSError):
+                    if os.getsid(process.pid) == pgid:
+                        found[process.pid] = process
+    except Exception:  # a failed scan must never break the kill: keep what was found
+        pass
+    if root is not None and _call_running(root):  # the wrapper, by its own identity-checked handle
+        found.setdefault(root.pid, root)
+    pending = [*found]
+    while pending:
+        for child in by_parent.get(pending.pop(), ()):
+            if child.pid not in found:
+                found[child.pid] = child
+                pending.append(child.pid)
+    return {pid: p for pid, p in found.items() if _call_running(p)}
+
+
+def _signal_outside_group(members: dict, pgid: int, sig) -> None:
+    """Send ``sig`` to the members that left the group; ``killpg`` already reached the rest."""
+    for process in members.values():
+        try:
+            if os.getpgid(process.pid) != pgid:
+                process.send_signal(sig)
+        except Exception:
+            continue
+
+
+def _await_call_exit(proc, root, pgid: int, members: dict, timeout: float, expected_start) -> bool:
+    """The TERM grace: wait until the group and every member are gone, reaping the wrapper and
+    adding each child a member forks meanwhile to ``members`` while its parent can still be seen.
+    The session scan runs only while the leader's identity still holds: once the wrapper is
+    reaped its PID may be recycled, and a recycled leader's session is not ours."""
+    deadline = time.monotonic() + timeout
+    while True:
+        with contextlib.suppress(Exception):
+            proc.poll()
+        by_session = _leader_is_ours(pgid, expected_start)
+        members.update(_call_processes(root, pgid, members, by_session=by_session))
+        try:
+            os.killpg(pgid, 0)  # windows-footgun: ok — POSIX process-group alive probe
+            group_gone = False
+        except ProcessLookupError:
+            group_gone = True
+        except PermissionError:
+            group_gone = False
+        if group_gone and not any(_call_running(p) for p in members.values()):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+
+
+def _stop_call_processes(root, pgid: int, known: dict, *, by_session: bool, limit_s: float = 1.0) -> dict:
+    """SIGSTOP every live process the command started and rescan until no scan finds a new one,
+    so a parent cannot fork a child the KILL misses. Each stop is awaited:
+    a process in the middle of a fork completes it before it stops."""
+    try:
+        import psutil
+    except Exception:
+        return {}
+    deadline = time.monotonic() + limit_s
+    stopped: dict = {}
+    while True:
+        found = _call_processes(root, pgid, {**known, **stopped}, by_session=by_session)
+        new = [p for pid, p in found.items() if pid not in stopped]
+        if not new:
+            return stopped
+        suspended = []
+        for process in new:
+            stopped[process.pid] = process
+            with contextlib.suppress(Exception):
+                process.suspend()
+                suspended.append(process)
+        for process in suspended:  # one we may not signal is still KILLed by PID, or never stops
+            while time.monotonic() < deadline:
+                try:
+                    if process.status() in (psutil.STATUS_STOPPED, psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD):
+                        break
+                except Exception:
+                    break
+                time.sleep(0.002)
+        if time.monotonic() >= deadline:
+            # Out of time (a process in D state never stops): KILL what was found; the caller's
+            # post-KILL rescan catches what forked meanwhile.
+            return {**stopped, **_call_processes(root, pgid, stopped, by_session=by_session)}
+
+
 def _leader_is_ours(pgid, expected_start) -> bool:
     """The setsid group leader's PID == its PGID.  Confirm it is still the process we
     spawned before signalling the whole group, so a recycled PID/PGID can never take
@@ -1084,8 +1197,11 @@ def _kill_process_group_posix(proc) -> None:
             pass
         _sweep_escaped_descendants(descendants, pgid)
         return
+    root = None
     try:  # psutil children snapshot; empty on any failure (must never break the kill)
         import psutil
+        if proc.returncode is None:  # unreaped, so the PID cannot have been recycled
+            root = psutil.Process(proc.pid)
         descendants = psutil.Process(proc.pid).children(recursive=True)
     except Exception:
         descendants = []
@@ -1094,14 +1210,38 @@ def _kill_process_group_posix(proc) -> None:
         # posix_spawn shim, #107029): killpg would signal the caller itself. Tear down by PID.
         _kill_known_pids(proc, descendants)
     else:
+        members: dict = {}
         try:
-            os.killpg(pgid, signal.SIGTERM)  # windows-footgun: ok — POSIX only (see _IS_WINDOWS gate in caller)
-            if not _wait_for_group_exit(proc, pgid, 1.0):
-                if not _leader_is_ours(pgid, expected_start):
-                    # Leader exited during the grace window; do not escalate to
-                    # SIGKILL on a possibly-recycled PGID.
-                    return
-                os.killpg(pgid, signal.SIGKILL)  # windows-footgun: ok — POSIX only (see _IS_WINDOWS gate in caller)
+            # the TERM, its grace and the KILL reach every process the command
+            # started, including those that left the group (GNU `timeout` setpgid()s, a daemonizer
+            # setsid()s). Each signal goes to a stopped set: a stopped process cannot fork a child
+            # the signal misses, or die and orphan one outside the session before it is seen.
+            members = _stop_call_processes(root, pgid, {p.pid: p for p in descendants}, by_session=True)
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(pgid, signal.SIGTERM)  # windows-footgun: ok — POSIX only (see _IS_WINDOWS gate in caller)
+            _signal_outside_group(members, pgid, signal.SIGTERM)
+            for process in members.values():  # resume only what was stopped above, so TERM lands
+                with contextlib.suppress(Exception):
+                    process.resume()
+            gone = _await_call_exit(proc, root, pgid, members, 1.0, expected_start)
+            ours = _leader_is_ours(pgid, expected_start)
+            # A recycled leader PID means its session is not ours: find survivors by ancestry only.
+            stopped = _stop_call_processes(root, pgid, members, by_session=ours)
+            members.update(stopped)  # a KILL that raises below still reaches every stopped process
+            if not gone or stopped:
+                if ours and not gone:  # never SIGKILL the PGID of a leader recycled during the grace
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(pgid, signal.SIGKILL)  # windows-footgun: ok — POSIX only (see _IS_WINDOWS gate in caller)
+                _kill_known_pids(None, stopped.values())
+                # KILLed processes cannot fork, so a few rescans converge on anything forked by a
+                # process the stop pass could not stop in time. ``late`` also holds members KILLed
+                # above that are not dead yet; KILLing them again is harmless.
+                for _ in range(3):
+                    late = _call_processes(root, pgid, members, by_session=_leader_is_ours(pgid, expected_start))
+                    if not late:
+                        break
+                    members.update(late)
+                    _kill_known_pids(None, late.values())
                 _wait_for_group_exit(proc, pgid, 2.0)
                 with contextlib.suppress(subprocess.TimeoutExpired, OSError):
                     proc.wait(timeout=0.2)
@@ -1113,13 +1253,14 @@ def _kill_process_group_posix(proc) -> None:
             # drain hit its limit (#116855). Nothing group-wide is signalable, and the error
             # must not escape: the caller still owns the output it drained. Signal the known
             # PIDs instead so a live child (a group we may not signal) cannot outlive us.
-            _kill_known_pids(proc, descendants)
+            # Members the cleanup pass stopped are KILLed too, so none is left stopped.
+            _kill_known_pids(proc, [*descendants, *members.values()])
     _sweep_escaped_descendants(descendants, pgid)
 
 
 def _kill_known_pids(proc, descendants) -> None:
     """KILL the wrapper and its snapshotted descendants by PID (idempotent on zombies)."""
-    for target in (proc, *descendants):
+    for target in ((proc,) if proc is not None else ()) + tuple(descendants):
         with contextlib.suppress(Exception):
             target.kill()
 
@@ -1326,11 +1467,16 @@ class LocalEnvironment(BaseEnvironment):
         try:
             return super()._wait_for_process(proc, *args, **kwargs)
         finally:
-            if (reader := getattr(proc, "_hermes_secret_reader", None)) is not None:
-                reader.join(timeout=2)
-            if (owned_pgid := getattr(proc, "_hermes_owned_pgid", None)) is not None:
-                proc._hermes_owned_pgid = None
-                release_process_groups([owned_pgid])
+            self._release_spawned(proc)
+
+    def _release_spawned(self, proc) -> None:
+        """Join the secret hand-off reader and hand the group back from the owner-death supervisor;
+        also run for a command the timeout backstop killed without a wait."""
+        if (reader := getattr(proc, "_hermes_secret_reader", None)) is not None:
+            reader.join(timeout=2)
+        if (owned_pgid := getattr(proc, "_hermes_owned_pgid", None)) is not None:
+            proc._hermes_owned_pgid = None
+            release_process_groups([owned_pgid])
 
     def _spawn_long_lived(self, argv: list[str], child_env: dict | None) -> subprocess.Popen:
         """A long-lived process on this host: the same run environment as a command, owned so it and

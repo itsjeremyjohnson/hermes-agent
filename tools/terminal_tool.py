@@ -39,6 +39,7 @@ def _redact_terminal_error_text(value: Any) -> str:
     return redact_sensitive_text("" if value is None else str(value), force=True)
 
 
+from tools.arg_coercion import ToolArgError, numeric_arg
 from tools.registry import tool_error
 from tools.terminal_tool_lifecycle import (
     _call_in_flight, _cleanup_inactive_envs, _create_configured_env,
@@ -1025,7 +1026,9 @@ from tools.terminal_tool_guards import (
     _foreground_background_guidance, _safe_command_preview, _validate_workdir,
     gateway_lifecycle_block, locked_skill_block, self_repo_block, trailing_amp_background_command,
 )
-from tools.terminal_tool_background import _YIELDED_NOTE, spawn_background_process, yield_to_background_handler
+from tools.terminal_tool_background import (
+    _ACP_YIELDED_NOTE, _YIELDED_NOTE, in_acp_turn, spawn_background_process, yield_to_background_handler,
+)
 from tools.terminal_tool_result import _cwd_fallback_note, finalize_foreground_result
 
 
@@ -1267,6 +1270,15 @@ def _plan_execution(
         raise _Rejected(_error_json(
             f"Invalid command: expected string, got {type(command).__name__}", status="error",
         ))
+    # Reject non-positive timeouts before deadline math: ``timeout or
+    # default`` would silently turn 0 into the default, and a negative
+    # value is truthy and would fire an immediate "-Ns" timeout. "30s" or
+    # "30.5" got past arg coercion and raised TypeError there, so it
+    # is checked first, before config, scope, override and cwd resolution.
+    try:
+        timeout = numeric_arg(timeout, "timeout", positive=True, unit="seconds")
+    except ToolArgError as exc:
+        raise _Rejected(tool_error(str(exc))) from None
 
     config = _get_env_config()
     env_type = "local" if _host_local else config["env_type"]
@@ -1310,11 +1322,6 @@ def _plan_execution(
                 cwd, env_type, remapped,
             )
         cwd = remapped
-    # Reject non-positive timeouts before deadline math: ``timeout or
-    # default`` would silently turn 0 into the default, and a negative
-    # value is truthy and would fire an immediate "-Ns" timeout.
-    if timeout is not None and timeout <= 0:
-        raise _Rejected(tool_error(f"timeout must be a positive number of seconds (got {timeout})."))
     promoted = None
     if not background:
         # An over-cap foreground timeout is a bounded job the caller wants to wait for (test suites,
@@ -1472,10 +1479,12 @@ def _run_foreground(
             return _error_json(_redact_terminal_error_text(f"Command execution failed: {type(e).__name__}: {e}"))
 
     if result.get("yielded_session_id"):  # handed to the background: no exit status yet
+        acp = in_acp_turn()  # the yield handler cleared notify: an ACP turn cannot receive the notice
         return json.dumps({
             "output": result.get("output", ""), "exit_code": None, "error": None,
             "status": "yielded_to_background", "session_id": result["yielded_session_id"],
-            "pid": result.get("pid"), "notify_on_complete": True, "note": _YIELDED_NOTE,
+            "pid": result.get("pid"), "notify_on_complete": not acp,
+            "note": _ACP_YIELDED_NOTE if acp else _YIELDED_NOTE,
             **({"cwd_fallback": note} if (note := _cwd_fallback_note(result.get("cwd_fallback"))) else {}),
         }, ensure_ascii=False)
     if metered:
@@ -1579,6 +1588,7 @@ def terminal_tool(
     watch_patterns: Optional[list[str]] = None,
     _host_local: bool = False,
     _completion_output_chars: int = 0,
+    _private_background_output: bool = False,
     heartbeat: int = 0,
     persist_on_release: bool = False,
 ) -> str:
@@ -1685,6 +1695,7 @@ def terminal_tool(
                     completion_output_chars=_completion_output_chars,
                     heartbeat_seconds=heartbeat,
                     persist_on_release=persist_on_release,
+                    **({"private_output": True} if _private_background_output else {}),
                     auto_backgrounded=auto_bg is not None and plan.promoted_from_foreground_timeout is None,
                 )
                 if plan.promoted_from_foreground_timeout is not None:

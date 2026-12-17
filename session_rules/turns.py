@@ -152,6 +152,18 @@ _DEGENERATE_FINAL_NUDGE = (
     "WAS your complete answer, send it again exactly as before.]"
 )
 
+# Re-prompt after a progress/next-action line ("All evidence gathered — writing REPORT.md now.")
+# ended a turn that had done real tool work. Same false-positive contract as the degenerate nudge:
+# an answer that WAS complete comes back verbatim and is delivered, with the progress-line notice
+# if it still reads as one. It never authorizes a step that needs approval: a model holding for
+# the user's go-ahead is told to repeat itself, not to act.
+_PROGRESS_LINE_FINAL_NUDGE = (
+    "[System: Your previous message ended the turn on a progress line saying what you are doing "
+    "next, not the result. If the task is unfinished, continue it now with tool calls and then give "
+    "the complete answer. If you are waiting on the user, or that message WAS your complete answer, "
+    "send it again exactly as before. Do not take any step that needs approval.]"
+)
+
 # Re-prompt for finish_reason="tool_calls" with empty tool_calls (an interrupt mid-retry can persist it).
 _DROPPED_TOOLCALL_NUDGE_CONTENT = (
     "Your previous turn indicated a tool call but none was included. Do not narrate a plan or "
@@ -419,9 +431,9 @@ def _is_synthetic_compression_user_turn(message: Any) -> bool:
     return text in {
         COMPRESSION_CONTINUATION_USER_CONTENT, _LEGACY_COMPRESSION_CONTINUATION_USER_CONTENT,
         MAX_ITERATIONS_SUMMARY_REQUEST, _CODEX_INCOMPLETE_NUDGE, _CODEX_ACK_CONTINUATION_NUDGE,
-        _DEGENERATE_FINAL_NUDGE, _DROPPED_TOOLCALL_NUDGE_CONTENT, _EMPTY_TOOL_RESPONSE_NUDGE,
-        _LENGTH_CONTINUATION_NETWORK_STUB, _LEGACY_LENGTH_CONTINUATION_NETWORK_STUB,
-        _LENGTH_CONTINUATION_OUTPUT_LIMIT,
+        _DEGENERATE_FINAL_NUDGE, _PROGRESS_LINE_FINAL_NUDGE, _DROPPED_TOOLCALL_NUDGE_CONTENT,
+        _EMPTY_TOOL_RESPONSE_NUDGE, _LENGTH_CONTINUATION_NETWORK_STUB,
+        _LEGACY_LENGTH_CONTINUATION_NETWORK_STUB, _LENGTH_CONTINUATION_OUTPUT_LIMIT,
     } or text.startswith((
         _BACKGROUND_PROCESS_NOTIFICATION_PREFIX, TODO_INJECTION_HEADER + "\n", _LENGTH_CONTINUATION_DROPPED_TOOLS_PREFIX,
     ))
