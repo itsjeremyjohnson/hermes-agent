@@ -373,3 +373,56 @@ def test_terminal_alert_recovery_preserves_the_best_unsettled_evidence(home, mon
         assert "probe failed during legacy delivery" in digest["content"]
     scheduler.tick(verbose=False, headless=True)
     assert delivery_queue.claim_next() is None
+
+
+@pytest.mark.parametrize("damage", ["pending", "owner", "missing_status"])
+def test_bad_legacy_receipt_leaves_only_its_execution_pending(home, damage, caplog):
+    from cron.bot_chat_settle import reconcile
+
+    job = jobs.create_job("Sample", "every 1h", deliver="local")
+    pending = home / "cron" / "bot_chat_pending"
+    pending.mkdir(exist_ok=True)
+    bad_id, good_id = "a" * 32, "b" * 32
+    attempts = []
+    for key in (bad_id, good_id):
+        eid = begin(job)
+        attempts.append(eid)
+        executions.finish_execution(eid, success=True, delivery_outcome="queued")
+        # Recreate the old on-disk format, which the current scheduler no longer writes.
+        with executions._transaction() as conn:
+            conn.execute("UPDATE executions SET deferred_delivery_ids=? WHERE id=?", (json.dumps([key]), eid))
+    (pending / f"{good_id}.json").write_text(json.dumps({"id": good_id, "status": "settled"}))
+    broken = pending / f"{bad_id}.json"
+    if damage == "pending":
+        broken.write_text("{")
+    elif damage == "owner":
+        broken.write_text(json.dumps({"id": bad_id, "status": "queued", "home": str(home)}))
+        broken = home / "runtime" / DELIVERY_DIR_NAME / f"{bad_id}.json"
+        broken.parent.mkdir(parents=True, exist_ok=True)
+        broken.write_text("[]")
+    else:
+        broken.write_text(json.dumps({"id": bad_id}))
+    evidence = broken.read_bytes()
+
+    reconcile()
+
+    assert [executions.get_execution(eid)["delivery_outcome"] for eid in attempts] == ["queued", "delivered"]
+    assert broken.read_bytes() == evidence
+    assert attempts[0] in caplog.text
+
+
+def test_auto_disable_notice_preserves_run_verification_and_uses_event_identity(home):
+    from cron.scheduler_delivery import _record_delivery_verification
+
+    job = jobs.create_job("Sample", "0 * * * *", timezone="UTC",
+                          schedule_error_policy="openclaw-v2026.9.1-agent",
+                          schedule_auto_disable_profile="default")
+    for _ in range(10):
+        assert jobs.mark_job_run(job["id"], False, "temporary error")
+    jobs.update_job(job["id"], {"last_delivery_unverified": ["sample:run"]})
+    notice = delivery_queue.claim_next()
+    _record_delivery_verification(notice["job"], ["sample:notice"])
+
+    saved = jobs.get_job(job["id"])
+    assert (saved["last_delivery_unverified"], notice["job"].get("execution_id")) == (
+        ["sample:run"], saved["auto_disabled"]["notification_id"])

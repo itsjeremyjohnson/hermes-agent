@@ -1055,7 +1055,7 @@ def _record_delivery_verification(job: dict, unverified_targets: list) -> None:
             stored.update(values)
             save_jobs(jobs)
 
-        if not job.get("_cron_recovery_digest"):
+        if not (job.get("_cron_recovery_digest") or job.get("_cron_auto_disable_notice")):
             _with_job(job["id"], apply)
     except Exception as exc:  # pragma: no cover - defensive
         logger.debug("Job '%s': could not record delivery verification: %s", job.get("id"), exc)

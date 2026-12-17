@@ -120,31 +120,35 @@ def reconcile() -> None:
 
 def _reconcile_legacy() -> None:
     """Use the pre-upgrade manifest when available. An incomplete target set stays pending."""
-    from cron.bot_chat_legacy import read_pending
-    from cron.delivery_outcome import settle_quietly
     from cron.executions import queued_legacy_deliveries
-    from cron.jobs import get_job
 
     for row in queued_legacy_deliveries():
         try:
-            ids = json.loads(row["deferred_delivery_ids"])
-        except (ValueError, TypeError):
-            logger.warning("Ignoring malformed legacy Bot Chat manifest for %s", row["id"])
-            continue
-        if not isinstance(ids, list) or not ids or not all(isinstance(item, str) for item in ids):
-            continue
-        job = get_job(row["job_id"]) or {}
-        current = job.get("last_delivery_queued") or {}
-        receipts = {receipt.get("delivery_id"): receipt for receipt in current.values() if isinstance(receipt, dict)}
-        targets = {}
-        for delivery_id in ids:
-            legacy = read_pending(delivery_id)
-            receipt = receipts.get(delivery_id) or legacy
-            if not receipt:
-                break
-            targets[delivery_id] = {**receipt, "delivery_id": delivery_id,
-                                    "home": (legacy or {}).get("home") or receipt.get("home")}
-        if len(targets) == len(ids):
-            terminal = _outcome({"targets": targets, "inline_delivered": 0, "error": None})
-            if terminal:
-                settle_quietly(row["job_id"], row["id"], terminal=terminal[:2])
+            _reconcile_legacy_row(row)
+        except Exception:
+            logger.warning("Legacy Bot Chat delivery %s could not be reconciled", row["id"], exc_info=True)
+
+
+def _reconcile_legacy_row(row: dict) -> None:
+    from cron.bot_chat_legacy import read_pending
+    from cron.delivery_outcome import settle_quietly
+    from cron.jobs import get_job
+
+    ids = json.loads(row["deferred_delivery_ids"])
+    if not isinstance(ids, list) or not ids or not all(isinstance(item, str) for item in ids):
+        return
+    job = get_job(row["job_id"]) or {}
+    current = job.get("last_delivery_queued") or {}
+    receipts = {receipt.get("delivery_id"): receipt for receipt in current.values() if isinstance(receipt, dict)}
+    targets = {}
+    for delivery_id in ids:
+        legacy = read_pending(delivery_id)
+        receipt = receipts.get(delivery_id) or legacy
+        if not receipt:
+            break
+        targets[delivery_id] = {**receipt, "delivery_id": delivery_id,
+                                "home": (legacy or {}).get("home") or receipt.get("home")}
+    if len(targets) == len(ids):
+        terminal = _outcome({"targets": targets, "inline_delivered": 0, "error": None})
+        if terminal:
+            settle_quietly(row["job_id"], row["id"], terminal=terminal[:2])

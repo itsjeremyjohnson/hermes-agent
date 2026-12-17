@@ -87,7 +87,8 @@ def disable_after_failures(job, now):
         name = " ".join(str(job.get("name") or job["id"]).split())[:120]
         notification = {
             "id": notification_id,
-            "job": {"id": job["id"], "name": name,
+            "job": {"id": job["id"], "name": name, "execution_id": notification_id,
+                    "_cron_auto_disable_notice": True,
                     "deliver": "bot-chat:" + job["schedule"]["auto_disable_profile"]},
             "content": (f'Automation "{name}" was auto-disabled after '
                         f'{job["failure_streak"]} consecutive run failures.\n'
