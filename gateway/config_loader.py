@@ -492,7 +492,7 @@ def bridge_core_env_settings(yaml_cfg: dict, platforms_data: dict) -> None:
         set_env("SIGNAL_REQUIRE_MENTION", str(signal_cfg["require_mention"]).lower())
 
 
-def read_yaml_layers(home: Path) -> dict:
+def read_yaml_layers(home: Path, *, expand_env: bool = True) -> dict:
     """User ``config.yaml`` with the managed overlay applied — the YAML the gateway loader sees.
 
     Raises on a malformed user file (the loader then falls back to env + gateway.json WITHOUT the
@@ -500,6 +500,9 @@ def read_yaml_layers(home: Path) -> dict:
     values: a fleet host with no ``config.yaml`` must still honor them. Any pre-activation predicate
     (``gateway.relay.relay_explicitly_disabled``) reads through here so it cannot disagree with
     ``load_gateway_config()`` on which files count.
+
+    ``expand_env=False`` returns both layers with their ``${VAR}`` refs verbatim, for a caller that
+    reads ANOTHER home's file from inside a profile secret scope.
     """
     from hermes_cli.config_backend import config_exists, read_config_doc
 
@@ -514,12 +517,13 @@ def read_yaml_layers(home: Path) -> dict:
     # adapter settings (webhook secret, api_server key, teams credentials) arrive resolved
     # instead of as literal refs. User layer first: the managed overlay is expanded by
     # apply_managed_overlay itself and must not be re-resolved (config_effective._effective order).
-    yaml_cfg = _expand_env_vars(yaml_cfg)
+    if expand_env:
+        yaml_cfg = _expand_env_vars(yaml_cfg)
 
     # Managed scope: overlay administrator-pinned values (this loader bypasses
     # hermes_cli.config.load_config, so managed quick_commands / stt would otherwise be ignored).
     from hermes_cli import managed_scope
-    return managed_scope.apply_managed_overlay(yaml_cfg)
+    return managed_scope.apply_managed_overlay(yaml_cfg, expand_env=expand_env)
 
 
 def load_yaml_layer(home: Path, gw_data: dict) -> None:

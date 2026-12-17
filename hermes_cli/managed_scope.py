@@ -135,7 +135,7 @@ def _parse_managed_env(path: Path) -> dict[str, str]:
     return load_env_file(path)
 
 
-def apply_managed_overlay(config: dict) -> dict:
+def apply_managed_overlay(config: dict, *, expand_env: bool = True) -> dict:
     """Overlay administrator-pinned config values on top of an already-built dict.
 
     ``${VAR}`` refs in the managed config expand against the PROCESS env only, so a user cannot
@@ -143,6 +143,7 @@ def apply_managed_overlay(config: dict) -> dict:
     to ``model.default`` so it can't clobber the dict shape callers expect; managed values
     deep-merge ON TOP per leaf while sibling keys stay user-controlled. Fail-open: returns
     ``config`` unchanged when no scope is present or on any error. Mutates and returns ``config``.
+    ``expand_env=False`` leaves the managed refs verbatim (``gateway.config_loader.read_yaml_layers``).
     """
     try:
         managed = load_managed_config()
@@ -150,7 +151,9 @@ def apply_managed_overlay(config: dict) -> dict:
             return config
         # Imported lazily to avoid an import cycle (config imports managed_scope).
         from hermes_cli.config import _deep_merge, _expand_env_vars, _normalize_root_model_keys
-        managed_expanded = _normalize_root_model_keys(_expand_env_vars(managed))
+        # Either way a fresh tree: ``managed`` is the shared parse cache and must not be aliased.
+        managed_expanded = _normalize_root_model_keys(
+            _expand_env_vars(managed) if expand_env else copy.deepcopy(managed))
         # _normalize_root_model_keys only promotes the string when root provider/base_url
         # keys exist to migrate; handle the bare case here (matches cli.py) so _deep_merge
         # never replaces the caller's ``model`` dict with a string.

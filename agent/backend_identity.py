@@ -13,7 +13,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from enum import Enum
-from typing import Optional
+from typing import Literal, Optional
 
 from hermes_cli.route_identity import normalize_route_base_url
 
@@ -131,3 +131,36 @@ def should_skip_candidate(
     True when it is the same backend as ``failed`` along the axis ``scope`` invalidated.
     Every fallback/dedup/skip site must call this."""
     return _SCOPE_PREDICATES.get(scope, same_deployment)(candidate, failed)
+
+
+def bound_route(
+    provider: Optional[str], model: Optional[str], base_url: Optional[str] = None, *,
+    set_by: Literal["config", "init", "binder"],
+) -> BackendIdentity:
+    """A route in bound form: the model name the binder sends, and the provider label as written.
+
+    Every route comparison in the fallback walk is between two values in bound form, and a bound
+    value is never normalized again. ``bind_route_entry`` passes the model through
+    ``normalize_model_for_provider`` (a literal ``custom:`` prefix stripped, dots to hyphens, a vendor
+    prefix added), and that call takes off one matching prefix per pass, so a second pass can turn
+    one model into another (``custom/x`` into ``x``). ``set_by`` says where the value came from:
+    - ``"config"``, a chain entry: still as written, so it is normalized.
+    - ``"init"``, the primary or the route the agent is on before any fallback: agent init (and
+      ``/model``) normalized it unless the provider is an aggregator (``agent_init.py``), so it is
+      normalized only for an aggregator.
+    - ``"binder"``, the current route ``bind_route_entry`` set: already bound, never normalized.
+    If the normalizer raises, the model stays as written, as in ``bind_route_entry``.
+
+    The provider label is kept as written: the resolver picks a backend by ``_normalize_aux_provider``
+    and then by a lookup of named custom providers in config, which can send an alias such as ``grok``
+    to the user's own endpoint, so no comparison without a config read can tell when two labels are
+    one backend."""
+    from hermes_cli.model_normalize import _AGGREGATOR_PROVIDERS, normalize_model_for_provider
+
+    model = model or ""
+    if set_by == "config" or (set_by == "init" and provider in _AGGREGATOR_PROVIDERS):
+        try:
+            model = normalize_model_for_provider(model, provider or "")
+        except Exception as norm_err:  # health: allow BLE001 -- the binder's own guard; a bad catalog entry keeps the raw id
+            logger.warning("Could not normalize model %r for provider %r: %s", model, provider, norm_err)
+    return BackendIdentity.build(provider, model, base_url)

@@ -2432,7 +2432,8 @@ def _positive_int(value: Any, default: int, *, minimum: int = 1) -> int:
 def _module_hermes_argv() -> list[str]:
     """Interpreter-bound Hermes CLI invocation (``hermes_cli.main`` is the
     console-script target — there is no top-level ``hermes`` package)."""
-    return [sys.executable, "-m", "hermes_cli.main"]
+    from cron.scheduler_worker_env import hermes_child_python
+    return [hermes_child_python(Path(project_root_str())), "-m", "hermes_cli.main"]
 
 
 def _absolute_hermes_path(path: str) -> str:
@@ -2640,8 +2641,8 @@ def _retag_legacy_worker_sessions(workspaces_root_path: str) -> None:
 
 def _worker_argv(task: Task, profile_arg: str, hermes_home: Optional[str]) -> list[str]:
     """The profile owner executes; this subprocess only waits for its receipt."""
-    import sys
-    return [sys.executable, "-m", "hermes_cli.kanban_worker_client"]
+    from cron.scheduler_worker_env import hermes_child_python
+    return [hermes_child_python(Path(project_root_str())), "-m", "hermes_cli.kanban_worker_client"]
 
 
 def _restart_safe_worker_argv(task: Task, command: list[str]) -> list[str]:
@@ -2798,7 +2799,7 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
     # above strips our PYTHONPATH entries, so a PYTHONPATH-launched dispatcher's child died on
     # `No module named 'hermes_cli'` (#112729). Pinned last, after every other env decision.
     from cron.scheduler_worker_env import pin_hermes_tree_on_pythonpath
-    env = pin_hermes_tree_on_pythonpath(env, Path(project_root_str()))
+    env = pin_hermes_tree_on_pythonpath(env, Path(project_root_str()), cmd[0])
     # A worker spawned by a managed systemd gateway must leave the gateway's
     # cgroup before startup; otherwise restarting the service kills the worker
     # that is performing the handoff.

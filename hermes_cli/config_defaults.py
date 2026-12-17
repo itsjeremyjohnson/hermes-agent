@@ -29,6 +29,10 @@ DEFAULT_CONFIG = {
     "fallback": {"min_switch_reset_seconds": 0},
     "credential_pool_strategies": {},
     "toolsets": ["hermes-cli"],
+    # Profile-defined toolsets: {name: [tool or toolset, ...]} (toolsets.py::register_config_toolsets).
+    "custom_toolsets": {},
+    # ACP-injected MCP servers: acp.mcp_tools.<server> takes an mcp_servers.<name>.tools block.
+    "acp": {"mcp_tools": {}},
     # journal_mode: SQLite journal mode for every Hermes DB. "wal" default; use "delete" on
     # weak-fsync/shared filesystems where WAL is not crash-safe (macOS virtiofs, NFS, SMB).
     "database": {
@@ -65,6 +69,9 @@ DEFAULT_CONFIG = {
         # Turn cap. null = unlimited (default; caps caused silent mid-task truncation). Positive int
         # caps; "none"/"unlimited"/"inf"/0/-1 also mean unlimited (resolve_turn_limit).
         "max_turns": None,
+        # Per-request output-token cap for ACP sessions (``hermes acp``). null = no cap (provider
+        # default). Also the ceiling for truncation retries, and a turn gets one truncation recovery.
+        "max_output_tokens": None,
         # Optional one-time model-visible checkpoint warning before a finite turn cap is exhausted.
         # null = off; set a ratio strictly between 0 and 1 (for example, 0.75).
         "budget_warning_ratio": None,
@@ -181,6 +188,8 @@ DEFAULT_CONFIG = {
         "environment_probe": True,
         # Bot Mode teammate-messaging protocol section (silent unless desktop Bot Mode manages it).
         "bot_mode_protocol": True,
+        # Opt-in batching and delegation guidance for canonical Bot Chat managers.
+        "bot_mode_manager": False,
         # Embedder-supplied text appended to the system prompt's environment-hints block, so a host
         # wrapping Hermes (sandbox runner, managed platform) can describe proxy/credential/ mount
         # layout without editing SOUL.md. Env HERMES_ENVIRONMENT_HINT overrides it.
@@ -265,6 +274,9 @@ DEFAULT_CONFIG = {
         # vision_analyze and prepend the description. vision_analyze stays a tool regardless.
         "image_input_mode": "auto",
         "disabled_toolsets": [],
+        # When true, a platform with no platform_toolsets entry gets no tools
+        # instead of its default composite (restricted profiles).
+        "strict_platform_toolsets": False,
         # Model name (any reasonable spelling) -> effort level; overrides agent.reasoning_effort
         # when the current model matches. Edit in config.yaml (no CLI support: dots in keys).
         "reasoning_overrides": {},
@@ -1273,6 +1285,10 @@ DEFAULT_CONFIG = {
         # One external provider: bundled (retaindb, byterover) or catalog-installed (honcho,
         # hindsight, supermemory, mem0, openviking, holographic). Empty = built-in only.
         "provider": "",
+        # Agent contexts / platforms (e.g. ["cron", "flush", "subagent"]) that must not activate
+        # the external memory provider. Also honors ``plugins.<provider>.excluded_contexts``
+        # (and ``plugins.hermes-memory-store.excluded_contexts`` for ``holographic``).
+        "excluded_contexts": [],
     },
     # Subagent delegation: `backend` = task-routing strategy ("default": keys below), `backends.<name>` = its settings.
     "delegation": {
@@ -2193,6 +2209,8 @@ DEFAULT_CONFIG = {
             # response_store.db write several hundred KB. 0 = store tool outputs verbatim
             # (default: the capped text is what the model is replayed on the next turn).
             "history_tool_output_max_chars": 0,
+            # Exact POST callback aliases on the default listener, path -> platform.
+            "platform_event_routes": {},
         },
     },
     # Real-time token streaming to messaging platforms (gateway; restart after enabling). Off by

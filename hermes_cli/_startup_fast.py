@@ -200,10 +200,13 @@ def print_fast_version_info(*, check_updates: bool = True) -> None:
     """
     # Registry-owned banner label (includes "· upstream <sha>" for git installs); banner.py keeps
     # rich/prompt_toolkit lazy, so this import is light.
+    # ``hermes --version`` never loads .env, so a config ref .env defines must not warn here.
     try:
         from hermes_cli.banner import format_banner_version_label
+        from hermes_cli.config import defer_unset_env_ref_warnings
 
-        print(format_banner_version_label())
+        with defer_unset_env_ref_warnings():
+            print(format_banner_version_label())
     except Exception:
         from hermes_cli import __release_date__
         from hermes_cli.version_info import get_version_info

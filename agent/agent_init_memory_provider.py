@@ -17,6 +17,61 @@ logger = logging.getLogger("run_agent")
 # Deduped: the gateway builds a fresh AIAgent per message, so it would warn every turn.
 _warned_unavailable_providers: set[tuple[str, str, str]] = set()
 
+# Memory providers whose plugin config lives under a distinct ``plugins.<key>`` section.
+_PROVIDER_PLUGIN_CONFIG_KEYS: dict[str, tuple[str, ...]] = {
+    "holographic": ("hermes-memory-store",),
+}
+
+
+def _normalize_excluded_contexts(raw: Any) -> set[str]:
+    if isinstance(raw, str):
+        items = [part.strip() for part in raw.split(",")]
+    elif isinstance(raw, (list, tuple, set)):
+        items = [item for item in raw if isinstance(item, str)]
+    else:
+        return set()
+    return {item.strip().lower() for item in items if item and item.strip()}
+
+
+def memory_provider_excluded_context(
+    agent: Any,
+    cfg: dict[str, Any] | None,
+    provider_name: str,
+    platform: str | None,
+) -> str | None:
+    """Return the matched excluded context name when ``provider_name`` must not activate
+    for this agent, else ``None``.
+
+    Reads ``memory.excluded_contexts``, ``memory.<provider>.excluded_contexts``, and the
+    active provider's plugin section (``plugins.<provider>.excluded_contexts`` plus
+    ``plugins.hermes-memory-store.excluded_contexts`` for ``holographic``). Matches against
+    ``agent.memory_agent_context``, ``platform``, and the derived ``agent_context``.
+    """
+    if not isinstance(cfg, dict) or not provider_name:
+        return None
+    excluded: set[str] = set()
+    memory_cfg = cfg.get("memory")
+    if isinstance(memory_cfg, dict):
+        excluded |= _normalize_excluded_contexts(memory_cfg.get("excluded_contexts"))
+        provider_mem_cfg = memory_cfg.get(provider_name)
+        if isinstance(provider_mem_cfg, dict):
+            excluded |= _normalize_excluded_contexts(provider_mem_cfg.get("excluded_contexts"))
+    plugins_cfg = cfg.get("plugins")
+    if isinstance(plugins_cfg, dict):
+        section_keys = (provider_name, *_PROVIDER_PLUGIN_CONFIG_KEYS.get(provider_name, ()))
+        for key in section_keys:
+            section = plugins_cfg.get(key)
+            if isinstance(section, dict):
+                excluded |= _normalize_excluded_contexts(section.get("excluded_contexts"))
+    if not excluded:
+        return None
+    explicit_ctx = getattr(agent, "memory_agent_context", None)
+    derived_ctx = explicit_ctx or (platform if platform in ("cron", "subagent") else "primary")
+    for candidate in (explicit_ctx, platform, derived_ctx):
+        if isinstance(candidate, str) and candidate.strip().lower() in excluded:
+            return candidate.strip().lower()
+    return None
+
 
 def _unavailable_warning_key(name: str, kind: str = "unavailable") -> tuple[str, str, str]:
     """Once per profile home, provider and kind of trouble: one multiplexed gateway/Desktop backend

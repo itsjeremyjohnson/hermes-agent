@@ -310,6 +310,34 @@ def _content_filter_fallback(st: _Trunc, _retry: TurnRetryState) -> Optional[Tru
     return None
 
 
+def _hard_cap(agent: Any) -> Optional[int]:
+    """The operator output cap (ACP ``agent.max_output_tokens``, a positive int), else None."""
+    cap = getattr(agent, "_hard_output_cap", None)
+    return cap if isinstance(cap, int) else None
+
+
+def _hard_cap_spent(agent: Any) -> bool:
+    """A hard output cap allows one truncation recovery per turn, whatever cut the reply off:
+    true once a later truncation arrives, which must end the turn instead."""
+    return _hard_cap(agent) is not None and getattr(agent, "_capped_truncations", 0) > 1
+
+
+def _count_capped_truncation(agent: Any) -> bool:
+    """Count a truncation against the hard cap's one recovery per turn; ``_hard_cap_spent`` after it.
+    The cap bounds the turn, not only each request: without this a reply that hits it every time
+    rides 4 continuations, 3 Codex continuations, or 4 tool-call retries per tool round."""
+    if _hard_cap(agent) is not None:
+        agent._capped_truncations = getattr(agent, "_capped_truncations", 0) + 1
+    return _hard_cap_spent(agent)
+
+
+def _mark_cap_stop(agent: Any, result: dict[str, Any]) -> dict[str, Any]:
+    """Tag a turn the hard cap ended: ACP tells the client, whose streamed reply would otherwise
+    stop mid-sentence and look complete."""
+    result["output_cap_hit"] = agent._hard_output_cap
+    return result
+
+
 def _continue_text(st: _Trunc, _retry: TurnRetryState, assistant_message: Any) -> TruncationVerdict:
     """Text truncation (no tool calls): append the fragment + a continuation nudge (up to
     4), then the ceiling exit that drops the fragment trail and keeps the stitched partial.
@@ -332,7 +360,8 @@ def _continue_text(st: _Trunc, _retry: TurnRetryState, assistant_message: Any) -
         st.truncated_response_parts.append((_interim_content, st.is_stub))
 
     filled = st.window_filled
-    if n < 4 and filled is None:
+    cap_spent = _hard_cap_spent(agent)
+    if n < 4 and filled is None and not cap_spent:
         _dropped_tools = getattr(st.response, "_dropped_tool_names", None)
         if st.is_stub and _dropped_tools:
             agent._vprint(
@@ -361,7 +390,10 @@ def _continue_text(st: _Trunc, _retry: TurnRetryState, assistant_message: Any) -
     agent._vprint(
         f"{agent.log_prefix}⚠️  Not continuing — each attempt would only grow the prompt."
         if filled is not None else
-        f"{agent.log_prefix}⚠️  Response still truncated after {n} continuation attempts — "
+        (f"{agent.log_prefix}⚠️  Response truncated again this turn (output cap "
+         f"{agent._hard_output_cap:,} tokens: one recovery per turn) — "
+         if cap_spent else
+         f"{agent.log_prefix}⚠️  Response still truncated after {n} continuation attempts — ")
         + ("keeping the partial response received so far." if partial_response
            else "no visible text was produced."),
         force=True, diagnostic=True,
@@ -372,10 +404,14 @@ def _continue_text(st: _Trunc, _retry: TurnRetryState, assistant_message: Any) -
             f"{partial_response}\n\n{notice}" if partial_response else notice,
             f"Prompt used {filled[0]} of {filled[1]} context tokens; no room to answer",
         )
-    return st.end_turn(
+    verdict = st.end_turn(
         partial_response or _CEILING_NO_TEXT,
-        "Response remained truncated after 4 continuation attempts",
+        "Response truncated again after this turn's one recovery under the output cap" if cap_spent
+        else "Response remained truncated after 4 continuation attempts",
     )
+    if cap_spent:
+        _mark_cap_stop(agent, verdict.result)
+    return verdict
 
 
 def _model_output_limit(agent: Any) -> Optional[int]:
@@ -410,16 +446,27 @@ def _retry_truncated_tool_call(st: _Trunc, api_kwargs: Any) -> TruncationVerdict
     a real output-cap truncation needs it, harmless for a network stall — else refuse to
     execute incomplete arguments."""
     agent = st.agent
-    if st.truncated_tool_call_retries < 4:
+    cap_spent = _hard_cap_spent(agent)
+    if st.truncated_tool_call_retries < 4 and not cap_spent:
         st.truncated_tool_call_retries += 1
         n = st.truncated_tool_call_retries
         if st.is_stub:
             agent._buffer_vprint(f"⚠️  Stream interrupted mid tool-call — retrying ({n}/4)...")
         else:
             agent._buffer_vprint(f"⚠️  Truncated tool call detected — retrying API call ({n}/4)...")
-        agent._ephemeral_max_output_tokens = boosted_output_cap(
-            agent, agent._requested_output_cap_from_api_kwargs(api_kwargs), n
-        )
+        requested_cap = agent._requested_output_cap_from_api_kwargs(api_kwargs)
+        # Never retry below the budget that just truncated: the cap sent, else the provider
+        # default, which the reply's output_tokens meets or exceeds (the Codex seed below does the same).
+        effective_cap = requested_cap
+        if effective_cap is None:
+            usage = getattr(getattr(st, "response", None), "usage", None)
+            if usage is not None:
+                observed = normalize_usage(
+                    usage, provider=getattr(agent, "provider", None), api_mode=getattr(agent, "api_mode", None)
+                ).output_tokens
+                if observed:
+                    effective_cap = observed
+        agent._ephemeral_max_output_tokens = boosted_output_cap(agent, effective_cap, n)
         return st.done("continue")  # don't append the broken response
     agent._flush_status_buffer()
     _failure = FailoverReason.timeout.value if st.is_stub else "truncated"
@@ -447,10 +494,13 @@ def _retry_truncated_tool_call(st: _Trunc, api_kwargs: Any) -> TruncationVerdict
     agent._cleanup_task_resources(st.effective_task_id)
     # Prior tool batches can leave a tool-result tail; this path never reaches finalize_turn.
     close_interrupted_tool_sequence(st.messages, _final_response)
-    return st.end_turn(
+    verdict = st.end_turn(
         _final_response, cleanup=False,
         failure=(_failure, True),
     )
+    if cap_spent:
+        _mark_cap_stop(agent, verdict.result)
+    return verdict
 
 
 def recover_from_truncation(
@@ -530,8 +580,9 @@ def recover_from_truncation(
         agent._vprint(f"{agent.log_prefix}{line}", force=True, diagnostic=True)
         return st.end_turn(user_response, error)
 
+    cap_spent = _count_capped_truncation(agent)
     if agent.api_mode in _CONTINUABLE_MODES:
-        cf = _content_filter_fallback(st, _retry)
+        cf = None if cap_spent else _content_filter_fallback(st, _retry)
         if cf is not None:
             return cf
         if _trunc_msg is not None:
@@ -607,6 +658,7 @@ def continue_codex_incomplete(
 
     agent._codex_incomplete_retries += 1
     n = agent._codex_incomplete_retries
+    cap_spent = _count_capped_truncation(agent)
 
     interim_msg = agent._build_assistant_message(assistant_message, finish_reason)
     interim_has_content = bool((interim_msg.get("content") or "").strip())
@@ -654,7 +706,7 @@ def continue_codex_incomplete(
             append_message(messages, interim_msg)
             agent._emit_interim_assistant_message(interim_msg)
 
-    if reasoning_only and streak >= 3:
+    if reasoning_only and streak >= 3 and not cap_spent:
         if agent._try_activate_fallback(reason=FailoverReason.incomplete_response):
             logger.warning("%sCodex reasoning-only stall after %d attempts — switched to fallback", agent.log_prefix, streak)
             # The trigger may have consumed the turn budget; without a grace call the loop
@@ -672,7 +724,7 @@ def continue_codex_incomplete(
             agent._session_messages = messages
             return CODEX_FALLBACK_ACTIVATED
         # No fallback left: fall through to the terminal sentinel.
-    elif n < 3 or reasoning_only:
+    elif (n < 3 or reasoning_only) and not cap_spent:
         # A reasoning-only streak below 3 continues even once partials used up the aggregate
         # cap, so the mixed partial-then-stall variant reaches the ladder above.
         # If the interim has nothing the Responses converter will replay, a bare retry is
@@ -718,6 +770,10 @@ def continue_codex_incomplete(
     agent._codex_incomplete_retries = 0
     agent._codex_reasoning_only_streak = 0
     agent._persist_session(messages, conversation_history)
+    if cap_spent:
+        return _mark_cap_stop(agent, partial_result(
+            messages, api_call_count, "Codex response incomplete again after this turn's one recovery under the output cap"
+        ))
     return partial_result(
         messages, api_call_count, "Codex response remained incomplete after 3 continuation attempts"
     )
