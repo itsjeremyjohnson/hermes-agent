@@ -29,8 +29,20 @@ def defer(key: str, job: dict, content: str, home: Path, *, for_failure: bool) -
     path = root / f"{key}.json"
     if not path.exists():  # an existing record (queued or already transferred) keeps its status
         atomic_json_write(path, dict(
-            id=key, status="queued", job={k: job[k] for k in ("id", "name") if k in job}, content=content,
+            id=key, status="queued", job={k: job[k] for k in ("id", "name", "execution_id") if k in job}, content=content,
             home=str(home), for_failure=for_failure, sequence=time.time_ns()), fsync_dir=True, mode=0o600)
+
+
+def read_pending(delivery_id: str) -> dict | None:
+    """Read one of this profile's deferred records without transferring it."""
+    if not delivery_id or Path(delivery_id).name != delivery_id:
+        return None
+    path = get_hermes_home().resolve() / "cron" / "bot_chat_pending" / f"{delivery_id}.json"
+    try:
+        record = json.loads(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return None
+    return record if isinstance(record, dict) and record.get("id") == delivery_id else None
 
 
 def _queued(root: Path) -> list[tuple[Path, dict]]:

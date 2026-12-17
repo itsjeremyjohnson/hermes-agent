@@ -1420,6 +1420,45 @@ class TestCronOutputRetention:
         assert sorted(p.name for p in d.glob("*.md")) == names[-3:]
 
 
+    def test_failed_run_survives_success_window_but_failure_history_is_bounded(self, tmp_path, monkeypatch):
+        """exercise execute/save/mark, not prose-based failure detection."""
+        from cron import jobs, scheduler
+
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        (tmp_path / "scripts").mkdir()
+        script = tmp_path / "scripts/probe.py"
+        now = datetime(2026, 10, 23, tzinfo=UTC)
+        monkeypatch.setattr(jobs, "_hermes_now", lambda: now)
+        with jobs.use_cron_store(tmp_path):
+            job = jobs.create_job(None, "every 5m", script=str(script), no_agent=True, deliver="local")
+
+            def run(success):
+                nonlocal now
+                now += timedelta(seconds=1)
+                script.write_text("print('healthy')\n" if success else
+                                  "import sys; print('retention failure evidence'); sys.exit(17)\n")
+                assert scheduler.run_one_job(jobs.get_job(job["id"])) is True
+                assert jobs.get_job(job["id"])["last_status"] == ("ok" if success else "error")
+
+            run(False)
+            output_dir = tmp_path / "cron/output" / job["id"]
+            failed = next(output_dir.glob("*.md"))
+            for _ in range(50):
+                run(True)
+            assert failed.exists(), "failure evidence was lost after 50 successful runs"
+            assert "retention failure evidence" in failed.read_text()
+            assert len(list(output_dir.glob("*.md"))) == 51
+
+            for _ in range(10):
+                run(False)
+            failures = set(output_dir.glob("*.failed.md")) - {failed}
+            for _ in range(50):
+                run(True)
+            assert not failed.exists(), "the eleventh-newest failure must expire"
+            assert len(failures) == 10 and all(p.exists() for p in failures)
+            assert len(list(output_dir.glob("*.md"))) == 60
+
+
 # =========================================================================
 # claim_dispatch — pre-run one-shot crash safety (issue #38758)
 # =========================================================================

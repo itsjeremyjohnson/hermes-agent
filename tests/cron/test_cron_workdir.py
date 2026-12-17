@@ -204,7 +204,6 @@ class TestTickWorkdirPartition:
             return True, "output", "response", None
 
         monkeypatch.setattr(sched, "run_job", fake_run_job)
-        monkeypatch.setattr(sched, "save_job_output", lambda _jid, _o: None)
         monkeypatch.setattr(sched, "mark_job_run", lambda *_a, **_kw: None)
         monkeypatch.setattr(sched, "_deliver_result", lambda *_a, **_kw: None)
 
@@ -391,22 +390,20 @@ class TestRunJobTerminalCwd:
 
 
 def test_build_job_prompt_inline_script_receives_configured_workdir(monkeypatch, tmp_path):
-    """Callers that skip the wake-gate (no cached ``prerun_script``) run the script inline from
-    ``_build_job_prompt``; that path must honour the job's workdir too."""
-    from cron import scheduler_prompt, scheduler_script
+    """The inline pre-run path executes scripts in the job's selected workdir."""
+    from cron import scheduler_prompt
 
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    (scripts / "collect.py").write_text(
+        "from pathlib import Path\nprint(Path('fixture.txt').read_text())\n", encoding="utf-8",
+    )
     workdir = tmp_path / "project"
     workdir.mkdir()
-    observed: dict = {}
-
-    def run_script(script_path, workdir=None, cancel_event=None, interpreter=None):
-        observed["script_workdir"] = workdir
-        return True, "collected data"
-
-    monkeypatch.setattr(scheduler_script, "_run_job_script", run_script)
+    (workdir / "fixture.txt").write_text("collected data from project", encoding="utf-8")
     prompt = scheduler_prompt._build_job_prompt(
         {"id": "inline", "name": "inline", "prompt": "Review.", "script": "collect.py",
          "workdir": str(workdir)})
 
-    assert observed["script_workdir"] == str(workdir)
-    assert "collected data" in prompt
+    assert "collected data from project" in prompt

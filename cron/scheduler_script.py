@@ -21,6 +21,7 @@ import threading
 import time
 from cron.env_settings import cron_env_setting
 from cron.jobs import _ensure_cron_dir
+from cron.jobs_normalize import normalize_script_limit
 from pathlib import Path
 from typing import Any, Callable, Optional, TYPE_CHECKING
 
@@ -443,9 +444,92 @@ def _script_argv(
     return [python_exe, str(path)], env_overlay, None
 
 
+def _collect_bounded_script_output(
+    proc: subprocess.Popen, timeout: int, max_bytes: int,
+    cancel_event: Optional[_CancelEventLike],
+) -> tuple[bytes, bytes, Optional[str]]:
+    """Drain both binary pipes, retaining the last ``max_bytes`` bytes of each stream.
+
+    Nonblocking readers stop even if an already-reparented descendant retains a pipe. Only
+    the execution thread owns tree cleanup. Tail capture never changes the script's exit status.
+    Platforms without nonblocking pipe support fail closed when an output cap is requested.
+    """
+    chunks = [bytearray(), bytearray()]
+    stop_readers = threading.Event()
+    failed = threading.Event()
+    finished = [threading.Event(), threading.Event()]
+
+    def read_pipe(index, stream):
+        try:
+            while not stop_readers.is_set():
+                try:
+                    data = os.read(stream.fileno(), min(4096, max_bytes))
+                except BlockingIOError:
+                    stop_readers.wait(0.02)
+                    continue
+                if not data:
+                    break
+                # Each reader owns one buffer. Trim before extending so retained
+                # payload never exceeds the per-stream cap, even during a large write.
+                excess = len(chunks[index]) + len(data) - max_bytes
+                if excess > 0:
+                    del chunks[index][:excess]
+                chunks[index].extend(data)
+        except OSError:
+            failed.set()
+        finally:
+            finished[index].set()
+
+    from agent.memory_provider import spawn_context_thread
+    readers = []
+    error = None
+    deadline = time.monotonic() + timeout
+    try:
+        for index, stream in enumerate((proc.stdout, proc.stderr)):
+            os.set_blocking(stream.fileno(), False)
+            reader = spawn_context_thread(read_pipe, args=(index, stream),
+                                          name=f"cron-script-output-{proc.pid}-{index}", daemon=True)
+            reader.start()
+            readers.append(reader)
+        while True:
+            if failed.is_set():
+                error = "Script output could not be read"
+            elif cancel_event is not None and cancel_event.is_set():
+                from cron.cancellation import cancel_reason
+                error = f"Script cancelled: {cancel_reason(cancel_event)}"
+            elif time.monotonic() >= deadline:
+                error = f"Script timed out after {timeout}s"
+            elif all(event.is_set() for event in finished) and proc.poll() is not None:
+                break
+            if error is not None:
+                break
+            stop_readers.wait(0.02)
+    except Exception:
+        error = "Script output collection failed"
+        raise
+    finally:
+        stop_readers.set()
+        if error is not None:
+            _terminate_cron_script_tree(proc)
+            # A completed leader may still have descendants holding the pipes open. Every
+            # script starts its own session; its surviving POSIX group remains ours to stop.
+            if proc.returncode is not None and sys.platform != "win32":
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(proc.pid, signal.SIGKILL)  # windows-footgun: ok — POSIX-only branch
+        for reader in readers:
+            reader.join(timeout=1.0)
+        for stream in (proc.stdout, proc.stderr):
+            with contextlib.suppress(OSError):
+                stream.close()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=1.0)
+    return bytes(chunks[0]), bytes(chunks[1]), error
+
+
 def _run_job_script(
     script_path: str, workdir: Optional[str] = None,
     cancel_event: Optional[_CancelEventLike] = None, interpreter: Optional[str] = None,
+    *, script_timeout_seconds: Optional[int] = None, script_max_output_bytes: Optional[int] = None,
 ) -> tuple[bool, str]:
     """Execute a cron job's script and return ``(success, output)``; on failure *output* is the
     error message for the LLM to report. Env goes through ``build_subprocess_env`` (SECURITY.md
@@ -464,7 +548,13 @@ def _run_job_script(
     path, err = _resolve_script_path(script_path)
     if path is None:
         return False, err
-    script_timeout = _get_script_timeout()
+    try:
+        script_timeout = normalize_script_limit(script_timeout_seconds, "script_timeout_seconds")
+        max_bytes = normalize_script_limit(script_max_output_bytes, "script_max_output_bytes")
+    except ValueError as exc:
+        return False, str(exc)
+    if script_timeout is None:
+        script_timeout = _get_script_timeout()
     try:
         argv, env_overlay, err = _script_argv(path, interpreter)
         if argv is None:
@@ -502,11 +592,22 @@ def _run_job_script(
         # Use the job's workdir as the subprocess cwd when configured, otherwise default to the scripts-dir
         # parent (back-compat). NEVER mutate the Python process cwd — that would leak into concurrent
         # gateway sessions (#69396).
+        if max_bytes is not None:
+            popen_kwargs.pop("encoding", None)
+            popen_kwargs.pop("errors", None)
+            popen_kwargs["bufsize"] = 0
         proc = subprocess.Popen(
-            argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=max_bytes is None,
             cwd=workdir or str(path.parent), env=env, **popen_kwargs)
+        if max_bytes is not None:
+            stdout_bytes, stderr_bytes, error = _collect_bounded_script_output(
+                proc, script_timeout, max_bytes, cancel_event)
+            if error is not None:
+                return False, error
+            stdout_raw = stdout_bytes.decode("utf-8", errors="replace")
+            stderr_raw = stderr_bytes.decode("utf-8", errors="replace")
         deadline = time.monotonic() + script_timeout
-        while True:
+        while max_bytes is None:
             # Tree-kill on cancel AND timeout: killpg misses setsid grandchildren (watchdogs,
             # backgrounded shell jobs); kill_process_tree snapshots descendants BEFORE signalling.
             if cancel_event is not None and cancel_event.is_set():
@@ -579,7 +680,9 @@ def _run_job_script_with_claim_heartbeat(
     dispatched job, never re-read, so a stale runner cannot extend a replacement owner's claim."""
     def run() -> tuple[bool, str]:
         return _run_job_script(script_path, workdir=workdir, cancel_event=cancel_event,
-                               interpreter=job.get("interpreter"))
+                               interpreter=job.get("interpreter"),
+                               script_timeout_seconds=job.get("script_timeout_seconds"),
+                               script_max_output_bytes=job.get("script_max_output_bytes"))
 
     schedule = job.get("schedule")
     claim = job.get("run_claim")

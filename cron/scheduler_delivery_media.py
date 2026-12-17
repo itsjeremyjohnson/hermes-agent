@@ -65,6 +65,10 @@ def _send_media_via_adapter(
             except TimeoutError:
                 future.cancel()
                 raise
+            from cron.delivery_receipts import observe_result
+
+            if observe_result(result):
+                job["_media_delivery_confirmed"] = True
             raw = getattr(result, "raw_response", None)
             if result and getattr(result, "success", False) and isinstance(raw, dict) and raw.get("ambiguous"):
                 # Sent but the ack was lost: possibly delivered, so never an error (a re-run

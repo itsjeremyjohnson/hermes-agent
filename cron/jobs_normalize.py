@@ -33,3 +33,11 @@ def _normalize_failure_deliver(value: Any) -> Optional[str]:
     if isinstance(value, (list, tuple)):
         return ",".join(str(p).strip() for p in value if str(p).strip()) or None
     return _normalize_job_optional_text(value)
+
+
+def normalize_script_limit(value: Any, name: str) -> Optional[int]:
+    if value is None:
+        return None
+    if type(value) is not int or not 0 < value <= 2**63 - 1:
+        raise ValueError(f"{name} must be a positive 64-bit integer or null.")
+    return value

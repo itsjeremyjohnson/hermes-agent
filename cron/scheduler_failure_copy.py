@@ -1,4 +1,4 @@
-"""Plain-language copy for the one-line cron failure notice delivered to a job's chat.
+"""Plain-language copy for the cron failure notice delivered to a job's chat.
 
 The scheduler classifies the failure text through ``agent.error_classifier.classify_api_error``
 (one classifier for the whole app, no cron-local regex ladder) and looks the verdict up here.
@@ -117,14 +117,39 @@ def provider_failure_notice(
     )
 
 
-def generic_failure_notice(job_name: str, job_id: str, cleaned_error: str) -> str:
-    """Unclassified failure: the cleaned error text plus where to look and what to do."""
+def _run_actions(job_id: str) -> str:
     return (
-        f"⚠️ Cron '{job_name}' failed: {cleaned_error}. "
         f"See the full run with `hermes cron runs {job_id}` (output saved under "
         f"{cron_output_dir_display(job_id)}); run it again with `hermes cron run {job_id}`, "
         f"edit it with `hermes cron edit {job_id}`, or pause it with `hermes cron pause {job_id}`."
     )
+
+
+def generic_failure_notice(job_name: str, job_id: str, cleaned_error: str) -> str:
+    """Unclassified failure: the cleaned error text plus where to look and what to do."""
+    return f"⚠️ Cron '{job_name}' failed: {cleaned_error}. {_run_actions(job_id)}"
+
+
+# A failed no_agent script's output is its report (a ``[CRON_FAILURE]`` list of URLs, a traceback),
+# so its notice keeps the lines and most of the length. The cap, about one Telegram message, only
+# stops a runaway script from flooding chat; adapters split anything over their own limit.
+SCRIPT_FAILURE_TEXT_LIMIT = 3500
+
+
+def script_failure_notice(job_name: str, job_id: str, script_text: str) -> str:
+    """Failed no_agent job: the script's failure text on its own lines, then where to look.
+    Over the cap, the text is cut at the last line break that keeps at least half the cap."""
+    text = script_text.strip()
+    if len(text) > SCRIPT_FAILURE_TEXT_LIMIT:
+        cut = text.rfind("\n", 0, SCRIPT_FAILURE_TEXT_LIMIT + 1)
+        if cut < SCRIPT_FAILURE_TEXT_LIMIT // 2:
+            cut = SCRIPT_FAILURE_TEXT_LIMIT
+        kept = text[:cut].rstrip()
+        text = (
+            f"{kept}\n… shortened: the first {len(kept)} of {len(text)} characters are shown; "
+            "the saved run has all of it."
+        )
+    return f"⚠️ Cron '{job_name}' failed:\n{text}\n\n{_run_actions(job_id)}"
 
 
 def script_timeout_notice(job_name: str, job_id: str) -> str:

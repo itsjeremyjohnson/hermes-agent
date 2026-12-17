@@ -21,20 +21,24 @@ def _point_db(monkeypatch, tmp_path):
 
 def test_successful_run_resolves_open_incidents_and_a_repeat_reopens_them(monkeypatch, tmp_path):
     inc = _point_db(monkeypatch, tmp_path)
-    inc_id, _ = inc.upsert_incident("job-1", "provider 503")
+    from cron import jobs
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    (scripts / "check.py").write_text("print('all good')\n")
+    job = jobs.create_job(None, "every 1h", script="check.py", no_agent=True)
+    inc_id, _ = inc.upsert_incident(job["id"], "provider 503")
     sched._mark_incident_alerted(inc_id)
     other_id, _ = inc.upsert_incident("job-2", "provider 503")
 
-    content, *_ = sched._compose_run_delivery(
-        {"id": "job-1", "name": "j1"}, success=True, error=None, final_response="all good", output_file=None)
-
-    assert content == "all good"
+    assert sched.run_one_job(job)
     assert inc.get_incident(inc_id)["state"] == "resolved"
     assert inc.get_incident(inc_id)["closed_at"]
     assert inc.get_incident(other_id)["state"] == "detected"  # another job's incident is untouched
     assert inc.count_incidents("resolved") == 1
 
-    same_id, reopened = inc.upsert_incident("job-1", "provider 503")
+    same_id, reopened = inc.upsert_incident(job["id"], "provider 503")
     assert same_id == inc_id and reopened is True
     assert inc.get_incident(inc_id)["state"] == "detected"
     assert inc.get_incident(inc_id)["closed_at"] is None

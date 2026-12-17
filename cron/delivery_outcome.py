@@ -36,19 +36,20 @@ def _settle_job_record(job_id: str, execution_id: str, delivery_error: Optional[
     # The queue row is redacted but not length-bounded; jobs.json gets the same cap as every
     # other last_delivery_error writer, and the no-op check compares the stored form.
     delivery_error = sanitize_persisted_error(delivery_error)
-    latest = latest_execution(job_id)
-    if latest is None or latest.get("id") != execution_id:
-        return False
-
     def apply(jobs, _i, job):
+        latest = latest_execution(job_id)
+        if latest is None or latest.get("id") != execution_id:
+            return False
         completions = job.get("canonical_completions") or []
         if not completions or completions[-1] != execution_id:
             return False
         status = job.get("last_status")
         if status == "delivery_queued":
             status = "delivery_failed" if delivery_error else "ok"
-        if (status, delivery_error) == (job.get("last_status"), job.get("last_delivery_error")):
+        if not job.get("last_delivery_queued") and (
+                status, delivery_error) == (job.get("last_status"), job.get("last_delivery_error")):
             return True
+        job["last_delivery_queued"] = None
         job["last_status"] = status
         job["last_delivery_error"] = delivery_error
         save_jobs(jobs)
@@ -76,11 +77,13 @@ def settled_outcome(execution_id: str) -> Optional[str]:
     return terminal[0] if terminal else None
 
 
-def settle_queued_delivery(job_id: Optional[str], execution_id: Optional[str]) -> bool:
+def settle_queued_delivery(
+    job_id: Optional[str], execution_id: Optional[str], *, terminal: tuple[str, Optional[str]] | None = None,
+) -> bool:
     """Apply the queue's terminal outcome for *execution_id*; False while still in flight."""
     if not job_id or not execution_id:
         return False
-    terminal = _terminal(str(execution_id))
+    terminal = terminal or _terminal(str(execution_id))
     if terminal is None:
         return False
     from cron.executions import settle_delivery_outcome
@@ -90,9 +93,11 @@ def settle_queued_delivery(job_id: Optional[str], execution_id: Optional[str]) -
     return True
 
 
-def settle_quietly(job_id: Optional[str], execution_id: Optional[str]) -> None:
+def settle_quietly(
+    job_id: Optional[str], execution_id: Optional[str], *, terminal: tuple[str, Optional[str]] | None = None,
+) -> None:
     """Bookkeeping failure must not undo a terminal at-most-once send or fail its run."""
     try:
-        settle_queued_delivery(job_id, execution_id)
+        settle_queued_delivery(job_id, execution_id, terminal=terminal)
     except Exception:
         logger.warning("Cron delivery %s: outcome write-back failed", execution_id, exc_info=True)

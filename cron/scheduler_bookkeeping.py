@@ -33,10 +33,10 @@ def _classify_delivery_outcome(
     normalized_deliver: str, incident_acked: bool, success: bool,
     delivery_queued=None, notification_suppressed: bool = False,
 ) -> str:
-    if delivery_error:
-        return "failed"
     if should_deliver and delivery_queued:
         return "queued"
+    if delivery_error:
+        return "failed"
     if notification_suppressed:
         return "suppressed"
     if should_deliver and unresolved_origin:
@@ -64,8 +64,13 @@ def finish_completed_run(d, fire_owner: Optional[str], execution_id: str, *, rec
     mark_kwargs: dict = {"delivery_error": d.delivery_error}
     from cron.scheduler_authority import journal_path
     journal = journal_path(job['id'], execution_id)
-    if not job.get('no_agent'):
+    if execution_id:
         mark_kwargs['execution_id'] = execution_id
+    if "anchor_ms" in (job.get("schedule") or {}):
+        from cron.executions import get_execution
+        execution = get_execution(execution_id)
+        if execution:
+            mark_kwargs["started_at"] = execution.get("started_at")
     if not d.success and job.pop("_model_unreachable", False):
         # Never-reached-the-model failure: schedule the Cowork-style bounded re-run
         # (cron/unreachable_retry.py) inside the same fenced store write.
@@ -79,12 +84,14 @@ def finish_completed_run(d, fire_owner: Optional[str], execution_id: str, *, rec
         # Provider window closed for a known duration: park past it (cron/quota_hold.py, #89376).
         mark_kwargs["quota_hold_seconds"] = _hold_s
         mark_kwargs["recover_consumed_fire"] = bool(job.get("_scheduled_instant"))
-    if d.success and not d.delivery_error and d.should_deliver and job.get("last_delivery_queued"):
+    if d.success and d.should_deliver and job.get("last_delivery_queued"):
         mark_kwargs["status"] = "delivery_queued"
     if fire_owner is not None:
         mark_kwargs["expected_fire_owner"] = fire_owner
     if d.blocked_config:
         mark_kwargs["status"] = "blocked_config"
+    if classification := job.get("_agent_error_classification"):
+        mark_kwargs["error_classification"] = classification
     # A run that removed its own record has nothing left to mark; the delivery above is its result.
     marked = scheduler.self_removal_delivery_allowed(job["id"]) or scheduler.mark_job_run(
         job["id"], d.success, d.error, **mark_kwargs)
@@ -109,9 +116,12 @@ def finish_completed_run(d, fire_owner: Optional[str], execution_id: str, *, rec
     if delivery_outcome == "queued":
         # A drain that already finished this send (cron/delivery_outcome.py) is the real outcome.
         delivery_outcome = settled_outcome(execution_id) or "queued"
-    if delivery_outcome in ("delivered", "not_configured") and not d.success:
-        # Failure ping left the process (or had a configured target): mark the incident alerted.
-        scheduler._mark_incident_alerted(d.failure_incident_id)
+    if (not d.success and d.delivery_attempted and delivery_outcome != "queued"
+            and job.get("_canonical_delivery_id") != execution_id):
+        from cron.incident_delivery import record_terminal_alert
+
+        record_terminal_alert(job["id"], execution_id, d.failure_incident_id, delivery_outcome,
+                              confirmed=bool(job.get("_delivery_any_confirmed")))
     from functools import partial
     from cron.executions import FIRER_FINISHED_STATES, get_execution, recover_receipted_execution
     finish = partial(recover_receipted_execution, job_id=job['id']) if recovered else scheduler.finish_execution

@@ -6,16 +6,20 @@ operator every run once acknowledged. Lifecycle: ``detected`` â†’ ``alerted`` â†
 job + same normalized error resolves to the SAME incident id, so a closed incident stays closed
 until the error text changes and mints a new one. ``alerted`` means a failure ping actually reached
 the operator (``alerted_at`` = when the latest one did; the scheduler withholds repeats until
-``cron.failure_repeat_alert_hours`` have passed). Incidents share ``cron/executions.db`` with
-``cron.executions`` (one ledger file).
+``cron.failure_repeat_alert_hours`` have passed). ``undelivered_at`` means the latest failure ping
+provably did not arrive (send error, or a deferred Bot Chat notice that ended ``ambiguous``); a
+recovery that resolves such an incident sends one "never delivered" digest instead of closing it
+silently. Incidents share ``cron/executions.db`` with ``cron.executions`` (one ledger file).
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import sqlite3
 import threading
+import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
@@ -93,6 +97,13 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
     )
     # Ledgers created before the alert-once gate lack ``alerted_at``; add it in place.
     add_column_if_missing(conn, "cron_incidents", "alerted_at", "alerted_at TEXT")
+    add_column_if_missing(conn, "cron_incidents", "undelivered_at", "undelivered_at TEXT")
+    add_column_if_missing(conn, "cron_incidents", "alert_attempt_id", "alert_attempt_id TEXT")
+    add_column_if_missing(conn, "cron_incidents", "alert_outcome", "alert_outcome TEXT")
+    conn.execute("""CREATE TABLE IF NOT EXISTS cron_incident_recoveries (
+        id TEXT PRIMARY KEY, job_id TEXT NOT NULL, job_json TEXT NOT NULL, reports_json TEXT NOT NULL
+    )""")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_cron_incident_recoveries_job ON cron_incident_recoveries(job_id)")
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_cron_incidents_job "
         "ON cron_incidents(job_id)"
@@ -181,6 +192,9 @@ def upsert_incident(
                    SET last_seen_at=?, error=?, output_file=?,
                        state=CASE WHEN state='resolved' THEN 'detected' ELSE state END,
                        alerted_at=CASE WHEN state='resolved' THEN NULL ELSE alerted_at END,
+                       undelivered_at=CASE WHEN state='resolved' THEN NULL ELSE undelivered_at END,
+                       alert_attempt_id=CASE WHEN state='resolved' THEN NULL ELSE alert_attempt_id END,
+                       alert_outcome=CASE WHEN state='resolved' THEN NULL ELSE alert_outcome END,
                        closed_at=CASE WHEN state='resolved' THEN NULL ELSE closed_at END
                    WHERE id=?""",
                 (now, stored_error, output_file, incident_id),
@@ -213,7 +227,7 @@ def set_incident_state(incident_id: str, state: str) -> bool:
             return False
         if state == "alerted":
             conn.execute(
-                "UPDATE cron_incidents SET state='alerted', alerted_at=? WHERE id=?",
+                "UPDATE cron_incidents SET state='alerted', alerted_at=?, undelivered_at=NULL WHERE id=?",
                 (now, incident_id),
             )
             return True
@@ -237,6 +251,98 @@ def set_incident_state(incident_id: str, state: str) -> bool:
 def ack_incident(incident_id: str) -> bool:
     """Acknowledge (close) an incident; ``False`` when missing or already closed."""
     return set_incident_state(incident_id, "closed")
+
+
+_UNCONFIRMED = {"failed", "unknown", "unverified", "not_configured"}
+
+
+def bind_alert_attempt(job_id: str, incident_id: str, attempt_id: str) -> None:
+    """Identify the latest requested alert within an open incident occurrence."""
+    with _transaction() as conn:
+        conn.execute("""UPDATE cron_incidents SET alert_attempt_id=?, alert_outcome='pending'
+            WHERE id=? AND job_id=? AND state IN ('detected','alerted')
+              AND alert_attempt_id IS NOT ?""",
+            (attempt_id, incident_id, job_id, attempt_id))
+
+
+def settle_alert_attempt(job_id: str, incident_id: str, attempt_id: str, outcome: str) -> None:
+    """Settle the exact request, including its old recovery snapshot if the job is healthy."""
+    now = _hermes_now().isoformat()
+    confirmed = outcome == "delivered"
+    unconfirmed = outcome in _UNCONFIRMED
+    with _transaction() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("""UPDATE cron_incidents SET alert_outcome=?,
+            state=CASE WHEN ? AND state='detected' THEN 'alerted' ELSE state END,
+            alerted_at=CASE WHEN ? THEN ? ELSE alerted_at END,
+            undelivered_at=CASE WHEN ? THEN NULL WHEN ? THEN ? ELSE undelivered_at END
+            WHERE id=? AND job_id=? AND alert_attempt_id=? AND alert_outcome='pending'
+              AND state != 'closed'""",
+            (outcome, confirmed, confirmed, now, confirmed, unconfirmed, now,
+             incident_id, job_id, attempt_id))
+        for row in conn.execute(
+            "SELECT id,reports_json FROM cron_incident_recoveries WHERE job_id=?", (job_id,)
+        ).fetchall():
+            reports = json.loads(row["reports_json"])
+            for report in reports:
+                if report["id"] == incident_id and report["pending"] == attempt_id:
+                    report["pending"] = None
+                    report["unconfirmed"] = unconfirmed or (report["unconfirmed"] and not confirmed)
+                    conn.execute("UPDATE cron_incident_recoveries SET reports_json=? WHERE id=?",
+                                 (json.dumps(reports), row["id"]))
+                    break
+
+
+def stage_incident_recovery(job: dict) -> None:
+    """Save the outcome obligations and close the source incidents in one transaction."""
+    now = _hermes_now().isoformat()
+    with _transaction() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        rows = conn.execute("""SELECT * FROM cron_incidents
+            WHERE job_id=? AND state IN ('detected','alerted') AND
+              (undelivered_at IS NOT NULL OR alert_outcome='pending')
+            ORDER BY first_seen_at, id""", (job["id"],)).fetchall()
+        if rows:
+            reports = [{
+                "id": row["id"], "last_seen_at": row["last_seen_at"], "error": row["error"],
+                "pending": row["alert_attempt_id"] if row["alert_outcome"] == "pending" else None,
+                "unconfirmed": row["undelivered_at"] is not None,
+            } for row in rows]
+            conn.execute("INSERT INTO cron_incident_recoveries VALUES (?,?,?,?)",
+                         ("cron-recovery:" + uuid.uuid4().hex, job["id"], json.dumps(job), json.dumps(reports)))
+        conn.execute("""UPDATE cron_incidents SET state='resolved', closed_at=?
+            WHERE job_id=? AND state IN ('detected','alerted')""", (now, job["id"]))
+
+
+def pending_alert_attempts() -> set[tuple[str, str, str]]:
+    """Read current and recovered obligations, each tied to one durable execution."""
+    if not _db_path().is_file():
+        return set()
+    with _transaction() as conn:
+        pending = {tuple(row) for row in conn.execute("""SELECT job_id,id,alert_attempt_id
+            FROM cron_incidents WHERE alert_outcome='pending' AND state != 'closed'""")}
+        for row in conn.execute("SELECT job_id,reports_json FROM cron_incident_recoveries"):
+            pending.update((row["job_id"], report["id"], report["pending"])
+                           for report in json.loads(row["reports_json"]) if report["pending"])
+        return pending
+
+
+def ready_recovery_digests() -> list[tuple[str, dict, list[dict]]]:
+    """Return recovery snapshots whose earlier alerts all have a disposition."""
+    if not _db_path().is_file():
+        return []
+    ready = []
+    with _transaction() as conn:
+        for row in conn.execute("SELECT id,job_json,reports_json FROM cron_incident_recoveries"):
+            reports = json.loads(row["reports_json"])
+            if not any(report["pending"] for report in reports):
+                ready.append((row["id"], json.loads(row["job_json"]), reports))
+    return ready
+
+
+def acknowledge_recovery_digest(recovery_id: str) -> None:
+    with _transaction() as conn:
+        conn.execute("DELETE FROM cron_incident_recoveries WHERE id=?", (recovery_id,))
 
 
 def close_incidents_for_recovered_job(job_id: str) -> int:

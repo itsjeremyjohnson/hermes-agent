@@ -8,6 +8,8 @@ late-bound (``_sched`` / module refs at the bottom) so monkeypatching the defini
 
 from __future__ import annotations
 
+from cron import delivery_receipts
+
 import asyncio
 import contextlib
 import logging
@@ -757,9 +759,9 @@ def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
         source_home = get_hermes_home().resolve()
         home = (get_profile_dir(profile) if profile else source_home).resolve()
         from gateway.warning_notifications import warning_notifications_enabled
-        from hermes_cli.config_effective import load_user_config_effective
+        from hermes_cli.config_effective import load_profile_config_effective
         suppress_notification = for_failure and not warning_notifications_enabled(
-            BOT_CHAT_POLICY_PLATFORM, load_user_config_effective(home / "config.yaml"))
+            BOT_CHAT_POLICY_PLATFORM, load_profile_config_effective(home))
         # run_one_job/claim_fire attach the durable execution id before delivery. The
         # transient fallback supports direct helper callers, never deduping recurring
         # runs by their (potentially identical) output or previous last_run timestamp.
@@ -787,7 +789,7 @@ def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
             except ValueError:  # the target's gateway is down or starting: not a disposition
                 from cron.bot_chat_legacy import defer
                 defer(key, job, content, home, for_failure=for_failure)
-                job.setdefault("_bot_chat_delivery_receipts", {})[target] = {"status": "queued", "delivery_id": key}
+                job.setdefault("_bot_chat_delivery_receipts", {})[target] = {"status": "queued", "delivery_id": key, "home": str(home)}
                 return f"{target} queued (receipt {key}): target profile not running; admitted once it is"
             if owner is None:
                 return f"bot-chat delivery to profile '{profile_label}' unverified: no canonical Bot Chat"
@@ -799,7 +801,7 @@ def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
             raise ValueError("delivery id already belongs to a different payload")
         status = receipt["status"]
         receipts = job.setdefault("_bot_chat_delivery_receipts", {})
-        receipts[target] = {"status": status, "delivery_id": key}
+        receipts[target] = {"status": status, "delivery_id": key, "home": str(home)}
         logger.info("Job '%s': Bot Chat %s receipt=%s status=%s",
                     job_id, profile_label, key, status)
         if status == "settled":
@@ -963,13 +965,13 @@ def _confirm_adapter_delivery(
         return False
     if _result_field(send_result, "delivered") is False:
         return False
-    if (
-        _result_field(send_result, "message_id") is None
-        and not _result_field(send_result, "raw_response")
-    ):
+    raw = _result_field(send_result, "raw_response")
+    explicit_uncertainty = ((isinstance(raw, dict) and raw.get("ambiguous"))
+                            or _result_field(send_result, "delivery") == "uncertain")
+    if explicit_uncertainty or (_result_field(send_result, "message_id") is None and not raw):
         logger.warning(
             "Job '%s': live adapter reported success with no delivery evidence "
-            "(no message_id, no raw_response) — treating as delivered but "
+            "from the transport — treating as delivered but "
             "UNVERIFIED",
             job_id)
         if unverified is not None:
@@ -1042,8 +1044,19 @@ def _record_delivery_verification(job: dict, unverified_targets: list) -> None:
         return
     job.update(values)
     try:
-        from cron.jobs import update_job
-        update_job(job["id"], values)
+        from cron.executions import latest_execution
+        from cron.jobs import _with_job, save_jobs
+
+        def apply(jobs, _index, stored):
+            if identity := job.get("execution_id"):
+                latest = latest_execution(job["id"])
+                if latest is not None and latest["id"] != identity:
+                    return
+            stored.update(values)
+            save_jobs(jobs)
+
+        if not job.get("_cron_recovery_digest"):
+            _with_job(job["id"], apply)
     except Exception as exc:  # pragma: no cover - defensive
         logger.debug("Job '%s': could not record delivery verification: %s", job.get("id"), exc)
 
@@ -1074,6 +1087,7 @@ class _TargetDelivery:
     inchannel_continuable: bool
     opened_thread_id: Optional[str]
     live_adapter_ready: bool = False
+    delivery_confirmed: bool = False
     force_document: bool = False  # [[as_document]]: images go unrecompressed
     live_error: Optional[str] = None  # the live lane's own rejection string, e.g. "send_path_degraded"
     # The adapter's SendResult.retryable verdict for live_error (carried by DeliverySendError on the
@@ -1295,6 +1309,7 @@ def _live_send_text(
             "assuming delivered (skipping standalone fallback "
             "to avoid duplicate)",
             job["id"], t.platform_name, t.chat_id)
+        delivery_receipts.note_unknown()
         return True, True, None
     except PartialDeliveryError as ex:
         # The head of a split send is already on screen: a standalone resend would duplicate it.
@@ -1318,6 +1333,7 @@ def _live_send_text(
     delivered_message_id = _result_field(send_result, "message_id")
     _evidence_gap: list = []
     send_success = _confirm_adapter_delivery(send_result, job["id"], _evidence_gap)
+    t.delivery_confirmed = bool(send_success and not _evidence_gap)
     if send_success and _evidence_gap:
         unverified_targets.append(t.where)
 
@@ -1395,6 +1411,7 @@ def _live_send_media(
         _media_errors = _send_media_via_adapter(
             t.runtime_adapter, t.chat_id, media_files, routed_media_metadata, t.loop, t.job,
             platform=t.platform, force_document=t.force_document)
+    t.delivery_confirmed |= bool(t.job.pop("_media_delivery_confirmed", False))
     if t.job.pop("_media_ack_lost", False) and t.where not in unverified_targets:
         unverified_targets.append(t.where)
     # Surface per-file failures into run status: text delivered but attachment lost is not ok.
@@ -1524,6 +1541,10 @@ def _deliver_standalone(
         delivery_errors.extend(target_errors)
         return
     result, err = _standalone_send(t, content, media_files)
+    if t.standalone_in_flight or isinstance(result, dict) and result.get("delivery") == "uncertain":
+        delivery_receipts.note_unknown()
+    elif not err and result and not result.get("error"):
+        t.delivery_confirmed = delivery_receipts.observe_result(result)
     partial = False
     if err is None and result and result.get("error"):
         # Not inside an except block — the error comes from the result dict, no traceback.
@@ -1717,6 +1738,7 @@ def _should_wrap_cron_response(job: dict, user_cfg: Any) -> bool:
     return bool(cron_cfg.get("wrap_response", True))
 
 
+@delivery_receipts.track_delivery
 def _deliver_result(
     job: dict, content: str, adapters=None, loop=None, *, for_failure: bool = False
 ) -> Optional[str]:
@@ -1724,9 +1746,13 @@ def _deliver_result(
     running) the live adapter is tried first (E2EE rooms can't use the standalone HTTP path), then
     standalone fallback. ``for_failure=True`` routes failure-category notices through the job's
     ``failure_deliver`` override when present (NS-788). Returns None on success, else an error."""
+    job.pop("_bot_chat_manifest_saved", None)
+    job.pop("_delivery_any_confirmed", None)
     job.pop("_bot_chat_delivery_receipts", None)
     job.pop("_notification_all_targets_suppressed", None)
-    targets = _resolve_delivery_targets(job, for_failure=for_failure)
+    targets = delivery_receipts.bound_targets()
+    if targets is None:
+        targets = _resolve_delivery_targets(job, for_failure=for_failure)
     if not targets:
         job["_delivery_reached_none"] = (outcome := _unresolved_delivery_outcome(job, for_failure)) is not None
         _record_delivery_verification(job, [])
@@ -1737,13 +1763,16 @@ def _deliver_result(
     # id is the idempotency key (the queue never retries an uncertain claimed send). Match on THIS
     # job's own attempt: a worker's script may dispatch another job in-process (`hermes cron run`),
     # and that nested delivery must not be keyed under the outer execution id.
+    from cron.delivery_queue import current_delivery_id
+
     external_execution = os.environ.get("_HERMES_CRON_EXTERNAL_WORKER", "")
-    if (external_execution and adapters is None
+    if (external_execution and adapters is None and current_delivery_id(job) is None
             and external_execution == str(job.get("execution_id") or "")
             and any(target["platform"] not in (BOT_CHAT_PLATFORM, ROOM_PLATFORM) for target in targets)):
         from cron.delivery_queue import enqueue_and_wait
 
         _record_delivery_verification(job, [])
+        job["_canonical_delivery_id"] = external_execution
         error = enqueue_and_wait(external_execution, job, content, for_failure=for_failure)
         from cron.delivery_queue import get_status
         delivery_status = get_status(external_execution)
@@ -1822,6 +1851,8 @@ def _deliver_result(
         return msg
 
     delivery_errors = []
+    inline_reached = 0
+    inline_confirmed = 0
     reached = 0  # targets that received the text (bot chat / room / local count when error-free)
     suppressed_targets = 0  # local: `job` is snapshotted into durable deferred records mid-loop
     for target in targets:
@@ -1835,21 +1866,26 @@ def _deliver_result(
         # Bot Chat owns admission; never concurrently resume a live owner's transcript.
         if target["platform"] == BOT_CHAT_PLATFORM:
             bot_chat_error = _deliver_to_bot_chat(job, content, target["chat_id"], for_failure=for_failure)
-            suppressed_targets += job.pop("_notification_all_targets_suppressed", False)
-            receipt = None
+            suppressed = job.pop("_notification_all_targets_suppressed", False)
+            suppressed_targets += suppressed
+            receipt_target = f"bot-chat:{target['chat_id'] or '(own)'}"
+            receipt = job.get("_bot_chat_delivery_receipts", {}).get(receipt_target)
             if bot_chat_error:
-                receipt_target = f"bot-chat:{target['chat_id'] or '(own)'}"
-                receipt = job.get("_bot_chat_delivery_receipts", {}).get(receipt_target)
                 if not receipt or receipt["status"] not in ("queued", "claimed"):
                     delivery_errors.append(bot_chat_error)
                 if receipt and receipt["status"] == "ambiguous":
                     unverified_targets.append(bot_chat_error)
             # A queued, claimed or ambiguous send may still arrive; anything else reached nobody.
             reached += not bot_chat_error or bool(receipt and receipt["status"] in ("queued", "claimed", "ambiguous"))
+            if not bot_chat_error and not suppressed:
+                inline_reached += 1
+                inline_confirmed += bool(receipt and receipt["status"] == "settled")
             continue
         if target["platform"] == ROOM_PLATFORM:
             room_error = deliver_to_room(job, content, target["chat_id"], for_failure=for_failure)
             delivery_errors.extend([room_error] if room_error else [])
+            inline_reached += not room_error
+            inline_confirmed += not room_error
             reached += not room_error
             continue
         if target["platform"] == "local":
@@ -1859,6 +1895,8 @@ def _deliver_result(
                                                 cleaned_delivery_content, diagnostic=for_failure)
             if local_error:
                 delivery_errors.append(local_error)
+            inline_reached += not local_error
+            inline_confirmed += not local_error
             reached += not local_error
             continue
 
@@ -1875,7 +1913,11 @@ def _deliver_result(
             target_errors=target_errors, delivery_errors=delivery_errors,
             unverified_targets=unverified_targets,
         )
-        reached += bool(delivered or _deliver_standalone(t, cleaned_delivery_content, media_files, target_errors, delivery_errors))
+        delivered = delivered or _deliver_standalone(
+            t, cleaned_delivery_content, media_files, target_errors, delivery_errors)
+        reached += bool(delivered)
+        inline_reached += bool(delivered)
+        inline_confirmed += t.delivery_confirmed
 
     # Filter-time drops apply to every target; report them once. A run whose every target was
     # suppressed sent nothing, so there is no drop to report.
@@ -1884,7 +1926,16 @@ def _deliver_result(
     else:
         delivery_errors.extend(policy_drop_errors)
     job["_delivery_reached_none"] = bool(delivery_errors) and not reached
+    from cron.bot_chat_settle import remember
+
+    job["_delivery_any_confirmed"] = bool(inline_confirmed)
+    remember(job, inline_delivered=inline_reached, inline_confirmed=inline_confirmed,
+             errors=delivery_errors, for_failure=for_failure)
     _record_delivery_verification(job, unverified_targets)
+    if unverified_targets:
+        delivery_receipts.note_verification(False)
+    elif inline_confirmed == len(targets):
+        delivery_receipts.note_verification(True)
     return "; ".join(delivery_errors) if delivery_errors else None
 
 
