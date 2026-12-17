@@ -297,8 +297,9 @@ STRATEGIES: list[tuple[str, Callable[[str, str], list[Span]]]] = [
     ("block_anchor", _strategy_block_anchor),
     ("context_aware", _strategy_context_aware)]
 
-# Matches from these only *approximately* resemble old_string — fine for one
-# unique replacement, never safe under replace_all.
+# Matches from these only *approximately* resemble old_string — applied only when the
+# span differs from old_string by whitespace/Unicode/backslash drift alone
+# (_detect_unseen_text), and never under replace_all.
 SIMILARITY_STRATEGIES = frozenset({"block_anchor", "context_aware"})
 _PRECISE_STRATEGIES = [entry for entry in STRATEGIES if entry[0] not in SIMILARITY_STRATEGIES]
 _SIMILARITY_TIER = [entry for entry in STRATEGIES if entry[0] in SIMILARITY_STRATEGIES]
@@ -442,6 +443,10 @@ def _run_strategy_chain(content: str, old_string: str, new_string: str, replace_
             drift_err = _detect_escape_drift(content, matches, old_string, new_string)
             if drift_err:
                 return content, 0, None, drift_err
+        if strategy_name in SIMILARITY_STRATEGIES:
+            unseen_err = _detect_unseen_text(content, matches, old_string, strategy_name)
+            if unseen_err:
+                return content, 0, None, unseen_err
 
         effective_new = _maybe_unescape_new_string(new_string, content, matches)
         new_content = _apply_replacements(
@@ -542,6 +547,49 @@ def _note_edit_match(strategy: Optional[str], miss: Optional[str] = None) -> Non
     except Exception:
         return
     note_edit_match(strategy, miss)
+
+
+# ── Unseen-text guard ────────────────────────────────────────────────────
+
+def _drift_key(text: str) -> str:
+    """``text`` minus representation drift: indentation, line-end and repeated whitespace,
+    Unicode typography, backslash-run length. Each whitespace run inside a line stays one
+    space, so ``foo bar`` and ``foobar`` keep different keys."""
+    lines = (" ".join(line.split()) for line in _unicode_normalize(text).split("\n"))
+    return re.sub(r"\\+", r"\\", "\n".join(lines))
+
+
+def _clip(text: str, limit: int = 160) -> str:
+    return text if len(text) <= limit else text[:limit - 3] + "..."
+
+
+def _detect_unseen_text(content: str, matches: list[Span], old_string: str,
+                        strategy_name: str) -> Optional[str]:
+    """Error string when a similarity span holds text old_string does not, else None.
+    Splicing new_string over such a span silently deletes words the caller never sent
+    (a sentence missing from a from-memory old_string on a long line still scores >= 0.80)."""
+    old_key = _drift_key(old_string)
+    for start, end in matches:
+        region = content[start:end]
+        file_key = _drift_key(region)
+        if file_key == old_key:
+            continue
+        # Line breaks are tokens too: the keys can differ only in where a line breaks.
+        file_words, old_words = re.findall(r"\S+|\n", file_key), re.findall(r"\S+|\n", old_key)
+        _tag, i1, i2, j1, j2 = next(
+            op for op in SequenceMatcher(None, file_words, old_words, autojunk=False).get_opcodes()
+            if op[0] != "equal")
+        file_part = _clip(" ".join(file_words[i1:i2])) or "(nothing)"
+        old_part = _clip(" ".join(old_words[j1:j2])) or "(nothing)"
+        line_no = content.count("\n", 0, start) + 1
+        return (
+            f"No edit was applied: old_string only approximately matches the file at "
+            f"L{line_no} (via the '{strategy_name}' strategy). The file has "
+            f"{file_part!r} where old_string has {old_part!r}, so replacing that text "
+            f"would rewrite file text old_string does not show. Re-read the file and "
+            f"retry with a short old_string copied exactly from it, such as one unique "
+            f"line or sentence next to the change.")
+    return None
 
 
 # ── Escape-drift guards ──────────────────────────────────────────────────

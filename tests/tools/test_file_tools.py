@@ -1011,6 +1011,31 @@ class TestSecretFileReadRedaction:
         assert self.SYNTH not in raw
         assert "«redacted" in raw
 
+    @patch("tools.file_tools._get_file_ops")
+    def test_search_omits_env_suffix_matches(self, mock_get, hermes_home, tmp_path):
+        """search_files content results drop hits from ``.env.passwords`` and from a
+        ``.env.<suffix>`` symlink whose target has an ordinary name; other hits survive."""
+        project = tmp_path / "project"
+        project.mkdir()
+        secret = "LOGIN_X_PASSWORD=synthetic-secret-123"
+        (project / ".env.passwords").write_text(secret + "\n", encoding="utf-8")
+        (project / "creds.txt").write_text(secret + "\n", encoding="utf-8")
+        (project / ".env.bak").symlink_to(project / "creds.txt")
+        ops = MagicMock()
+        ops.search.return_value = self._SearchResult([
+            self._Match(str(project / ".env.passwords"), secret),
+            self._Match(str(project / ".env.bak"), secret),
+            self._Match(str(project / "notes.md"), "LOGIN_X_PASSWORD is documented here"),
+        ])
+        mock_get.return_value = ops
+
+        from tools.file_tools import search_tool
+        raw = search_tool(pattern="LOGIN_X_PASSWORD", path=str(project), task_id="env-suffix-search")
+
+        assert "synthetic-secret-123" not in raw
+        assert ".env.passwords" not in raw and ".env.bak" not in raw
+        assert "is documented here" in raw
+
 
 class TestConflictMarkerFlag:
     def test_read_flags_balanced_conflict_blocks_only(self, tmp_path):

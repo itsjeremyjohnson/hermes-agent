@@ -1548,6 +1548,35 @@ class TestHermesHomePathClassification:
         assert not _is_secret_file_arg(str(tmp_path / "proj" / "config.yaml"))
         assert not _is_secret_file_arg("config.yaml")  # relative, not resolvable to the home
 
+    def test_env_suffix_variants_are_secret_files(self):
+        """Suffixes are sensitive unless the file is a template."""
+        from agent.redact import _command_reads_secret_file, _is_secret_file_arg
+
+        assert _is_secret_file_arg("~/.hermes/.env.passwords")
+        assert _is_secret_file_arg("/srv/app/.env.foo")
+        assert _is_secret_file_arg('".env.bak"')
+        assert _command_reads_secret_file("cat ~/.hermes/.env.passwords")
+        for template in (".env.example", ".env.sample", ".env.template", ".env.dist"):
+            assert not _is_secret_file_arg(template), template
+        assert not _is_secret_file_arg(".envoy.yaml")
+
+    def test_cat_env_passwords_output_is_redacted(self, tmp_path):
+        """The same assignment is masked for a sensitive file and visible for a template."""
+        from agent.redact import redact_terminal_output
+
+        line = "LOGIN_X_PASSWORD=synthetic-secret-123\n"
+        for name in (".env.passwords", ".env.example"):
+            (tmp_path / name).write_text(line, encoding="utf-8")
+        cmd = f"cat {tmp_path / '.env.passwords'}"
+        out = (tmp_path / ".env.passwords").read_text(encoding="utf-8")
+        assert "synthetic-secret-123" in out  # fixture really produced the secret
+        red = redact_terminal_output(out, cmd)
+        assert "synthetic-secret-123" not in red
+        assert "LOGIN_X_PASSWORD=" in red
+
+        template = (tmp_path / ".env.example").read_text(encoding="utf-8")
+        assert "synthetic-secret-123" in redact_terminal_output(template, f"cat {tmp_path / '.env.example'}")
+
 
 class TestFireworksToken:
     KEY = "fw_" + "A" * 40

@@ -326,13 +326,14 @@ class TestUnicodeSpaceAndMinusNormalized:
 class TestBlockAnchorThreshold:
     """Tests for the raised block_anchor threshold (Bug 4)."""
 
-    def test_high_similarity_matches(self):
-        """A block with >50% middle similarity should match."""
+    def test_high_similarity_match_with_different_text_is_refused(self):
+        """A >50%-similar middle is found, but its differing text is refused, not overwritten."""
         content = "def foo():\n    x = 1\n    y = 2\n    return x + y\n"
         pattern = "def foo():\n    x = 1\n    y = 9\n    return x + y"
-        _new, count, _strategy, _err = fuzzy_find_and_replace(content, pattern, "def foo():\n    return 0\n")
-        # Should match via block_anchor or earlier strategy
-        assert count == 1
+        new, count, _strategy, err = fuzzy_find_and_replace(content, pattern, "def foo():\n    return 0\n")
+        assert count == 0
+        assert "'block_anchor' strategy" in err and "'2' where old_string has '9'" in err
+        assert new == content
 
     def test_completely_different_middle_does_not_match(self):
         """A block where only first+last lines match but middle is completely different
@@ -693,14 +694,15 @@ class TestContextAwareCorrectness:
         assert err is not None
         assert result == content  # untouched
 
-    def test_all_lines_matching_still_replaces(self):
-        """A block where every line is a close match still applies (unique)."""
+    def test_all_lines_close_but_text_differs_is_refused(self):
+        """Every line close is still not the file's text: 'two' is not in old_string."""
         content = "alpha one\nbeta two\ngamma three\n"
         old = "alpha one\nbeta 2\ngamma three"  # close on every line
         new = "alpha one\nbeta TWO\ngamma three"
         result, count, _strategy, err = fuzzy_find_and_replace(content, old, new)
-        assert count == 1, f"err={err}"
-        assert "beta TWO" in result
+        assert count == 0
+        assert "'two' where old_string has '2'" in err
+        assert result == content
 
     def test_no_match_on_large_file_is_fast(self):
         """The anchor pre-filter keeps a no-match scan from being O(file×pattern)."""

@@ -20,6 +20,7 @@ from pathlib import Path, PurePosixPath
 
 from agent.file_safety import get_nt_namespace_error, get_read_block_error, is_blocked_device_path
 from agent.tool_result_classification import GUARDRAIL_REFUSAL_KEY
+from tools.arg_coercion import ToolArgError, numeric_arg
 from tools.binary_extensions import has_binary_extension
 from tools.skill_provenance import is_background_review
 from tools.file_operations import (
@@ -234,7 +235,7 @@ def _filter_read_blocked_search_results(result, task_id: str = "default") -> int
 
     def _allowed(path: str) -> bool:
         nonlocal omitted
-        if get_read_block_error(_resolved_match_path(path, task_id)):
+        if get_read_block_error(_resolved_match_path(path, task_id), requested=path):
             omitted += 1
             return False
         return True
@@ -679,7 +680,7 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, 
         # credential stores). Runs BEFORE document extraction so a
         # protected SQLite store (state.db) cannot be read through the extractor. Pass the RESOLVED path: the denylist's own
         # resolve() uses the process cwd and would miss a relative "auth.json".
-        block_error = get_read_block_error(str(_resolved))
+        block_error = get_read_block_error(str(_resolved), requested=path)
         if block_error:
             return tool_error(block_error)
 
@@ -1087,6 +1088,10 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
     """Search for content or files."""
     try:
         offset, limit = normalize_search_pagination(offset, limit)
+        try:  # "3x" raised TypeError at `context > 0`
+            context = numeric_arg(context, "context", unit="lines") or 0
+        except ToolArgError as exc:
+            return tool_error(str(exc))
 
         # Pagination args (and order) are part of the key so paging through truncated
         # results doesn't trip the repeated-search guard.
@@ -1119,7 +1124,7 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
             # path is itself denylisted (that error wins).
             if isinstance(exc, RuntimeError) and not get_read_block_error(path):
                 raise
-        block_error = get_read_block_error(resolved_search_path)
+        block_error = get_read_block_error(resolved_search_path, requested=path)
         if block_error:
             return tool_error(block_error)
 

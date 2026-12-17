@@ -8,6 +8,7 @@ conservative: originals are kept whenever a repair is not unambiguous.
 
 import json
 import logging
+import math
 from typing import Any, Dict
 
 from tools.registry import registry
@@ -223,6 +224,33 @@ def _coerce_number(value: str, integer_only: bool = False):
     if f != f or f in (float("inf"), float("-inf")):
         return value  # not JSON-serializable
     return int(f) if f == int(f) else value if integer_only else f
+
+
+class ToolArgError(ValueError):
+    """A model-supplied argument a handler cannot use; ``str()`` is the message for its tool error."""
+
+
+def numeric_arg(value: Any, name: str, *, integer: bool = True, positive: bool = False, unit: str = ""):
+    """*value* as the int (or, with ``integer=False``, number) a handler compares or computes with; None stays None.
+
+    coerce_tool_args leaves "30s", "30.5" (for an integer), "" and the like as strings, and direct
+    callers skip it, so such a value used to reach ``timeout <= 0`` and raise TypeError.
+    Numeric strings ("30", " 30 ", "1e3") are accepted; bool, inf/nan, non-numeric text, a fraction
+    when ``integer`` and a value <= 0 when ``positive`` raise :class:`ToolArgError` naming *name*.
+    """
+    if value is None:
+        return None
+    number = _coerce_number(value, integer_only=integer) if isinstance(value, str) else value
+    valid = (isinstance(number, (int, float)) and not isinstance(number, bool)
+             and (isinstance(number, int) or math.isfinite(number)))
+    if valid and integer:
+        valid = number == int(number)
+        number = int(number) if valid else number
+    if not valid or (positive and number <= 0):
+        kind = ("a positive " if positive else "an " if integer else "a ") + ("integer" if integer else "number")
+        per_unit = f" {'number ' if integer else ''}of {unit}" if unit else ""  # "a positive number of seconds"
+        raise ToolArgError(f"{name} must be {kind}{per_unit} (got {value!r})")
+    return number
 
 
 def _coerce_boolean(value: str):
