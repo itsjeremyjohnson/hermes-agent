@@ -130,3 +130,37 @@ finally:
     assert result.returncode == 0, (result.stdout, result.stderr)
     assert reviewed == ["fast", "slow"]
     assert result.stdout.strip() == "Both worker results reviewed."
+
+
+def test_quiet_manager_drains_worker_that_finishes_during_final_review(tmp_path):
+    from hermes_cli.quiet_single_query import continue_quiet_notify_completions
+    from terminal_backends.process_registry import process_registry
+
+    def worker(code):
+        proc = subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, text=True)
+        return proc, process_registry.adopt_local(proc, command="worker", cwd=str(tmp_path),
+                                                  session_key="final-review")
+
+    first, ready = worker("print('first response')")
+    second, pending = worker("import sys; sys.stdin.read(); print('last response')")
+    try:
+        assert ready._completion_event.wait(10)
+
+        def review(text):
+            if "first response" in text:
+                second.stdin.close()
+                assert pending._completion_event.wait(10)
+                return "first reviewed"
+            assert "last response" in text
+            return "both reviewed"
+
+        result = continue_quiet_notify_completions(
+            "final-review", review, owns_event=lambda event: event["session_key"] == "final-review",
+            manager_review=True, linger_budget=0)
+        assert result == "both reviewed"
+    finally:
+        for child in (first, second):
+            if child.poll() is None:
+                child.terminate()
+            child.wait(timeout=5)

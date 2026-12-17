@@ -23,6 +23,16 @@ def _configured_adapter(tmp_path, monkeypatch, port, path):
     return APIServerAdapter(load_gateway_config().platforms[Platform.API_SERVER])
 
 
+def test_gateway_shorthand_loads_event_routes(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    (tmp_path / "config.yaml").write_text(
+        "gateway:\n  api_server:\n    enabled: true\n    platform_event_routes:\n      /chat-hook: google_chat\n",
+        encoding="utf-8",
+    )
+    config = load_gateway_config().platforms[Platform.API_SERVER]
+    assert config.extra["platform_event_routes"] == {"/chat-hook": "google_chat"}
+
+
 @pytest.mark.asyncio
 async def test_configured_callback_reaches_platform_dispatch(tmp_path, monkeypatch, unused_tcp_port):
     adapter = _configured_adapter(tmp_path, monkeypatch, unused_tcp_port, "/chat-hook")

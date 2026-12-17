@@ -193,3 +193,18 @@ async def test_interrupt_completion_race_rechecks_exact_admission():
         ('session.interrupt', {'session_id': 's', 'execution_generation': 8}),
         ('prompt.receipt', {'session_id': 's', 'admission_id': 'ours'}),
     ]
+
+
+@pytest.mark.asyncio
+async def test_stop_after_a_failed_cancel_sends_a_fresh_cancel():
+    agent = agent_with_queued_prompt()
+    task = await queued(agent)
+    agent._gateway.rpc.side_effect = GatewayClientError('transport_lost')
+    with pytest.raises(GatewayClientError):
+        await agent.cancel('s')
+    agent._gateway.rpc.side_effect = None
+    agent._gateway.rpc.return_value = {'admission_id': 'ours', 'status': 'terminal', 'outcome': 'cancelled'}
+    await agent.cancel('s')
+    methods = [call.args[0] for call in agent._gateway.rpc.await_args_list]
+    assert methods == ['prompt.cancel', 'prompt.cancel']
+    assert (await settle(agent, task, 'cancelled')).stop_reason == 'cancelled'

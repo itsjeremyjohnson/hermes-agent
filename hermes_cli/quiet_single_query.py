@@ -257,6 +257,10 @@ def continue_quiet_notify_completions(
                 last = follow
         if timed_out:
             if manager_review:
+                # The last worker may have published during the drain or its review.
+                # Drain once more without extending the original deadline.
+                if not process_registry.pending_owned_completions(owns_event):
+                    continue
                 return {"failed": True, "error": "Manager completion wait expired before worker review",
                         "final_response": ""}
             break

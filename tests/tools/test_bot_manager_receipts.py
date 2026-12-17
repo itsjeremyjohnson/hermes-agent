@@ -37,6 +37,25 @@ def test_batch_preserves_admission_uncertainty_and_reply_obligations(tmp_path, m
         assert 'without resending' in result['detail']
 
 
+def test_batch_keeps_earlier_receipts_when_a_later_entry_raises(tmp_path, monkeypatch):
+    home = _managed_home(tmp_path)
+    manager = _FakeAgent(home)
+    manager._bot_mode_manager = True
+
+    def deliver(**kwargs):
+        if kwargs['target'] == 'coder':
+            raise KeyError('private assignment content')
+        return json.dumps({'status': 'queued'})
+
+    monkeypatch.setattr(message_agent_module, 'message_agent_tool', deliver)
+    from tools.bot_mode_batch import dispatch_batch
+    assignments = [{'target': 'researcher', 'message': 'read only'}, {'target': 'coder', 'message': 'read only'}]
+    result = json.loads(dispatch_batch(assignments, mixed_form=False, task_id='receipts', agent=manager))
+    assert (result['status'], result['sent']) == ('partial', 1)
+    assert [entry['result']['status'] for entry in result['results']] == ['queued', 'unknown']
+    assert 'private assignment content' not in json.dumps(result)
+
+
 @pytest.mark.parametrize('manager_mode, guidance', [
     (False, 'Finish your turn now'),
     (True, 'Dispatch any remaining ready independent assignments before ending your turn'),

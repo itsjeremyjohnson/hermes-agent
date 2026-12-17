@@ -106,7 +106,7 @@ def failure_next(job, now, started_at, previous_failure_streak):
     schedule = job["schedule"]
     if schedule["kind"] == "interval":
         normal = interval_schedule.next_run(
-            schedule, current, None if retryable or previous_failure_streak > 0 else started_at)
+            schedule, current, None if retryable or previous_failure_streak > 0 else jobs._parse_aware(started_at))
     else:
         normal = jobs.compute_next_run(schedule, now, timezone=job.get("timezone"))
     if normal is None:

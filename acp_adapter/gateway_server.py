@@ -428,9 +428,12 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
 
     def _cancel_once(self, session_id, admission_id):
         # Stop, the submit acknowledgement and shutdown can all observe the same admission.
-        # Keep the task until the prompt settles so even a completed cancel is not repeated.
+        # Keep a pending or successful cancel until the prompt settles so it is not repeated;
+        # a failed or cancelled one is replaced, so a later Stop sends a fresh cancel.
         key = session_id, admission_id
         task = self._inflight.get(key)
+        if task is not None and task.done() and (task.cancelled() or task.exception() is not None):
+            task = None
         if task is None:
             task = asyncio.create_task(self._cancel_admission(session_id, admission_id))
             if key in self._inflight:

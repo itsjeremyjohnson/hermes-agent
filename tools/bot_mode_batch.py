@@ -77,7 +77,7 @@ def dispatch_batch(assignments: Any, *, mixed_form: bool,
             result = json.loads(message_agent_tool(**assignment, task_id=task_id, agent=agent))
             if not isinstance(result, dict):
                 raise ValueError("Delivery returned a non-object acknowledgement")
-        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+        except Exception as exc:
             # Earlier entries may already be running. Keep their receipts and
             # mark this entry ambiguous; never automatically resend it.
             # Exception text can contain private payloads from an adapter.

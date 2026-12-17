@@ -219,11 +219,20 @@ def settle(path: str, proc: Any, *, exiting: bool) -> bool:
                 return False
             # The runner exited without recording (killed, or done before arm): the registry has it.
             record.update(exit_code=proc.exit_code, completion_reason=proc.completion_reason,
-                          output=proc.output_buffer)
+                          output=_redacted(proc.output_buffer))
         record["state"] = "pending"
         _write(path, record)
     _forget(path)
     return True
+
+
+def _redacted(output: str) -> str:
+    """``output`` as a record may store it (the runner applies the same two passes)."""
+    from agent.redact import redact_sensitive_text
+    from terminal_backends.process_registry import _redact_process_result
+
+    output = redact_sensitive_text(output, force=True, redact_url_credentials=True)
+    return _redact_process_result({"output": output})["output"]
 
 
 def run_and_settle(path: str, argv: list[str]) -> int:
@@ -296,6 +305,9 @@ def deliver(path: str) -> bool:
         record = _read(path)
         if record is None or record["state"] != "pending":
             return True
+        if _consumed_by_sender(path, record):
+            discard(path)
+            return True
         if not record.get("hermes_home") or not Path(record["db_path"]).is_file():
             return False
         with _owner_scope(record["hermes_home"]):
@@ -347,6 +359,9 @@ def deliver_pending(store, session_id: str, turn_lease_holder: str) -> int:
                 continue
             with _try_locked(path) as locked:
                 if not locked or not _addressed_to(record := _read(path), store, db_path, tip):
+                    continue
+                if _consumed_by_sender(path, record):
+                    discard(path)
                     continue
                 _append_row(store, tip, path, record, turn_lease_holder=turn_lease_holder)
                 _delivered(path, record)
@@ -466,6 +481,14 @@ def _delivered(path: str, record: dict) -> None:
 def _forget(path: str) -> None:
     with _armed_lock:
         _armed.pop(path, None)
+
+
+def _consumed_by_sender(path: str, record: dict) -> bool:
+    """Whether this interpreter armed ``record`` and its model has since read the reply. The settle
+    thread wakes on the same exit event as process(action='wait'), so it can mark the record
+    ``pending`` just before the wait consumes the completion."""
+    issued = _issued.get(path)
+    return record.get("armed_by") == _INTERPRETER and issued is not None and _delivered_in_process(issued[1])
 
 
 def _delivered_in_process(proc: Any) -> bool:

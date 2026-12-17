@@ -76,3 +76,18 @@ def test_blocked_anchored_job_uses_failure_cadence(tmp_path, monkeypatch):
         }})
         assert jobs.mark_job_run(job["id"], False, status="blocked_config", started_at="2026-11-27T12:03:00+00:00")
         assert jobs.get_job(job["id"])["next_run_at"] == "2026-11-27T12:15:00+00:00"
+
+
+def test_first_permanent_failure_uses_command_start_time(tmp_path, monkeypatch):
+    from datetime import UTC, datetime
+
+    monkeypatch.setattr(jobs, "_hermes_now", lambda: datetime(2026, 11, 27, 12, 5, tzinfo=UTC))
+    with jobs.use_cron_store(tmp_path):
+        job = jobs.create_job(None, "every 10m", no_agent=True, script="report.py")
+        jobs.update_job(job["id"], {"schedule": {
+            "kind": "interval", "minutes": 10, "anchor_ms": 1795780800000,
+            "error_policy": "openclaw-v2026.9.1-command", "auto_disable_profile": "reports",
+        }})
+        assert jobs.mark_job_run(job["id"], False, error="invalid input",
+                                 started_at="2026-11-27T12:03:00+00:00")
+        assert jobs.get_job(job["id"])["next_run_at"] == "2026-11-27T12:13:00+00:00"
