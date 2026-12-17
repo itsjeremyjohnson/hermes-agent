@@ -86,16 +86,16 @@ def test_both_transports_failing_names_both_and_suggests_config(monkeypatch):
     assert task._sse_fallback is False  # failed fallback must not latch
 
 
-def test_opaque_sdk_rejection_is_reported_with_the_servers_status_and_body(monkeypatch, caplog):
+def test_opaque_sdk_rejection_reports_status_and_path_without_url_secrets_or_body(monkeypatch, caplog):
     """mcp >= 2.0 folds a non-JSON 4xx into ``-32603 Server returned an error response``; the
-    warning and the both-transports ConnectionError must still name the HTTP status, the URL that
-    was requested and the body the server sent (#114350, #113359). A root that already carries the
-    status (httpx ``HTTPStatusError``) is left alone — no duplicated detail."""
+    warning and the both-transports ConnectionError must name the HTTP status and path while
+    withholding URL credentials, query secrets and the response body (#114350, #113359). A root that
+    already carries the status (httpx ``HTTPStatusError``) is left alone — no duplicated detail."""
     from tools.mcp_tool_errors import _make_http_rejection_recorder
     from tools.mcp_tool import sdk_httpx
 
     httpx2 = sdk_httpx()
-    body = '{"jsonrpc":"2.0","error":{"code":-32020,"message":"Unsupported MCP-Protocol-Version"}}'
+    body = '{"jsonrpc":"2.0","error":{"code":-32020,"message":"Unsupported MCP-Protocol-Version"},"echo":"Bearer SECRETBODY"}'
 
     async def _real_client_roundtrip(status, content_type):
         """The recorder on a real SDK-httpx client, through the streaming API the SDK uses; the
@@ -105,13 +105,12 @@ def test_opaque_sdk_rejection_is_reported_with_the_servers_status_and_body(monke
             lambda req: httpx2.Response(status, text=body, headers={"content-type": content_type}))
         async with httpx2.AsyncClient(transport=transport, event_hooks={
                 "response": [_make_http_rejection_recorder(sink)]}) as client:
-            async with client.stream("POST", "http://127.0.0.1:1/mcp", json={}) as resp:
+            async with client.stream("POST", "http://user:SECRETPASS@127.0.0.1:1/mcp?token=SECRETQUERY", json={}) as resp:
                 assert (await resp.aread()).decode() == body
         return sink
 
     assert asyncio.run(_real_client_roundtrip(200, "application/json")) == {}  # 2xx: nothing recorded
     recorded = asyncio.run(_real_client_roundtrip(400, "text/plain; charset=utf-8"))
-    assert recorded == {"status": 400, "method": "POST", "url": "http://127.0.0.1:1/mcp", "body": body}
 
     def _connect_sees(rejection):
         task, _calls = _task(monkeypatch, ExceptionGroup("g", [_SdkInternalError()]),
@@ -124,9 +123,12 @@ def test_opaque_sdk_rejection_is_reported_with_the_servers_status_and_body(monke
 
     with caplog.at_level("WARNING", logger="tools.mcp_tool"):
         message = _connect_sees(recorded)
-    detail = "Server returned an error response (HTTP 400 from POST http://127.0.0.1:1/mcp: " + body + ")"
+    detail = "Server returned an error response (HTTP 400 from POST http://127.0.0.1:1/mcp)"
     assert detail in message and "SSE: no sse" in message
     assert any(detail in rec.getMessage() for rec in caplog.records), caplog.text
+    for secret in ("SECRETPASS", "SECRETQUERY", "SECRETBODY"):
+        assert secret not in message
+        assert secret not in caplog.text
 
     # No rejection observed (the hook never fired): the SDK text stands alone, no fabricated detail.
     assert "Streamable HTTP: Server returned an error response; SSE" in _connect_sees({})
@@ -138,14 +140,17 @@ def test_opaque_rejection_without_fallback_surfaces_the_status(monkeypatch):
     task, calls = _task(monkeypatch, ExceptionGroup("g", [_SdkInternalError()]))
     task._ever_connected = True
     monkeypatch.setattr(MCPServerTask, "_streamable_http_transport", lambda self, *a, **k: self._http_rejection.update(
-        status=503, method="POST", url="http://127.0.0.1:1/mcp", body="upstream down") or object())
-    with pytest.raises(ConnectionError, match=r"HTTP 503 from POST http://127\.0\.0\.1:1/mcp: upstream down"):
+        status=503, method="POST", url="http://user:PASS503@127.0.0.1:1/mcp?token=QUERY503#FRAGMENT503",
+        body="BODY503") or object())
+    with pytest.raises(ConnectionError, match=r"\(HTTP 503 from POST http://127\.0\.0\.1:1/mcp\)\)$") as info:
         asyncio.run(task._run_http(dict(_CONFIG)))
+    for secret in ("PASS503", "QUERY503", "FRAGMENT503", "BODY503"):
+        assert secret not in str(info.value)
     assert "SSE" not in calls
 
 
-def test_rejection_recorder_masks_url_query_credentials():
-    """The recorded URL is interpolated into WARNING and ConnectionError text (#133713)."""
+def test_rejection_recorder_strips_url_query_and_fragment():
+    """The recorded URL is interpolated into WARNING and ConnectionError text (#133713, )."""
     from tools.mcp_tool import sdk_httpx
     from tools.mcp_tool_errors import _make_http_rejection_recorder
 
@@ -157,16 +162,17 @@ def test_rejection_recorder_masks_url_query_credentials():
         transport = httpx2.MockTransport(lambda req: httpx2.Response(504, text="gateway timeout"))
         async with httpx2.AsyncClient(transport=transport, event_hooks={
                 "response": [_make_http_rejection_recorder(sink)]}) as client:
-            await client.post(f"http://127.0.0.1:1/mcp?token={secret}&region=eu", json={})
+            await client.post(f"http://127.0.0.1:1/mcp?token={secret}&region=eu#frag", json={})
         return sink
 
     recorded = asyncio.run(_roundtrip())
     assert recorded["status"] == 504
-    assert recorded["url"] == "http://127.0.0.1:1/mcp?token=***&region=eu"
+    assert recorded["url"] == "http://127.0.0.1:1/mcp"
+    assert secret not in str(recorded)
 
 
-def test_rejection_recorder_masks_url_credentials_echoed_in_body():
-    """A proxy that echoes the request URL in its error body must not leak ``sig=`` (#133713)."""
+def test_rejection_recorder_omits_response_body():
+    """A proxy that echoes the request URL or secrets in its error body must not leak them (#133713, )."""
     from tools.mcp_tool import sdk_httpx
     from tools.mcp_tool_errors import _make_http_rejection_recorder
 
@@ -183,5 +189,5 @@ def test_rejection_recorder_masks_url_credentials_echoed_in_body():
         return sink
 
     recorded = asyncio.run(_roundtrip())
-    assert secret not in recorded["body"]
-    assert recorded["body"] == "denied: https://mcp.example/mcp?sig=***&v=1"
+    assert "body" not in recorded
+    assert secret not in str(recorded)

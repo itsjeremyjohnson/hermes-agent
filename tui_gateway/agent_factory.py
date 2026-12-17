@@ -431,10 +431,13 @@ def _load_enabled_toolsets(platform: str | None = None) -> list[str] | None:
             # An operator pin replaces the surface fold-in.
             return resolved
         fallback_notice = "[tui] no valid HERMES_TUI_TOOLSETS entries; using configured CLI toolsets"
+    restricted = False
     try:
         from hermes_cli.config import load_config
         from hermes_cli.tools_config import _get_platform_tools, _platform_toolsets_explicitly_saved
         cfg = load_config()
+        # This includes strict profiles with no CLI entry. Record it before discovery can fail.
+        restricted = _platform_toolsets_explicitly_saved(cfg, "cli")
         # include_default_mcp_servers=True is the runtime variant (the agent must be able to call
         # default MCP servers); the config-editing variant would silently drop MCP tools from the TUI.
         # Passing ``False`` here is the config-editing variant — used when we need to persist a toolset list
@@ -448,12 +451,14 @@ def _load_enabled_toolsets(platform: str | None = None) -> list[str] | None:
         # An explicitly saved list that resolves to nothing (``platform_toolsets.cli: []`` with no
         # enabled MCP servers) is an explicit zero-tool state, not "no filter": fail closed with []
         # instead of None (#82010). The client-surface fold-in must not resurrect tools the user
-        # explicitly switched off, so [] is returned bare. Only an ABSENT/unset key keeps the
+        # explicitly switched off, so [] is returned bare. Under ``agent.strict_platform_toolsets`` an
+        # ABSENT key is the same zero-tool state; otherwise only an absent/unset key keeps the
         # None = "no restriction" default below.
-        if _platform_toolsets_explicitly_saved(cfg, "cli"):
-            return []
-        return None
+        return [] if restricted else None
     except Exception:
+        if restricted:
+            _tui_notice("[tui] configured CLI toolsets could not be resolved; disabling all toolsets for this session")
+            return []
         if fallback_notice is not None:
             _tui_notice("[tui] no valid HERMES_TUI_TOOLSETS entries and configured CLI toolsets could not be loaded; enabling all toolsets")
         return None
@@ -672,11 +677,15 @@ def _make_agent(
     fallback_notice = runtime.pop("_fallback_notice", None)
     _pr = _load_provider_routing()
     platform = _resolve_agent_platform(platform_override)
+    from acp_adapter.session import _output_cap_from_config
+    output_cap = _output_cap_from_config((cfg.get("agent") or {}).get("max_output_tokens")) if platform == "acp" else None
     ignore_rules = is_truthy_value(os.environ.get("HERMES_IGNORE_RULES"))
     with _sessions_lock:
         session = _sessions.get(sid)
     agent = AIAgent(
-        model=model, max_iterations=_cfg_max_turns(cfg), provider=runtime.get("provider"),
+        model=model, max_iterations=_cfg_max_turns(cfg),
+        **({"max_tokens": output_cap} if output_cap is not None else {}),
+        provider=runtime.get("provider"),
         requested_provider=runtime.get("requested_provider"),
         base_url=runtime.get("base_url"), api_key=runtime.get("api_key"), api_mode=runtime.get("api_mode"),
         acp_command=runtime.get("command"), acp_args=runtime.get("args"),
@@ -706,6 +715,8 @@ def _make_agent(
         # The resolved provider's request body (a custom entry's extra_body), as the CLI/cron/gateway pass it.
         request_overrides=runtime.get("request_overrides"),
         prefill_messages=_load_prefill_messages() or None, **_agent_cbs(sid))
+    if output_cap is not None:
+        agent._hard_output_cap = output_cap
     if context_cwd_is_launch_artifact is None:
         context_cwd_is_launch_artifact = _context_cwd_is_launch_artifact(session)
     agent._context_cwd_is_launch_artifact = bool(context_cwd_is_launch_artifact)

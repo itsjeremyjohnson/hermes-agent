@@ -492,11 +492,12 @@ def _explicit_toolsets(
     """Enabled set when the saved list names configurable/plugin keys directly (subset inference over
     ``hermes-cli`` would re-enable disabled toolsets). A mixed list (``[hermes-cli, discord]``) still expands the
     composite; _DEFAULT_OFF_TOOLSETS applies to that implicit expansion only."""
-    from toolsets import resolve_toolset, TOOLSETS
+    from toolsets import get_toolset, resolve_toolset
 
     enabled = {ts for ts in toolset_names if ts in explicit_known_keys and _toolset_allowed_for_platform(ts, platform)}
     composite_tools = {
-        t for ts_name in toolset_names if ts_name not in explicit_known_keys and ts_name in TOOLSETS
+        t for ts_name in toolset_names
+        if ts_name not in explicit_known_keys and get_toolset(ts_name, include_registry=False) is not None
         for t in resolve_toolset(ts_name)}
     if composite_tools:
         enabled |= _configurable_subset_of(composite_tools, platform) - _default_off_toolsets(platform, explicitly_configured)
@@ -557,21 +558,35 @@ def _coerce_platform_toolsets_value(value, platform: str):
 
 
 def _platform_toolsets_explicitly_saved(config: dict, platform: str) -> bool:
-    """True when ``platform_toolsets.<platform>`` holds an explicitly saved LIST (even ``[]``).
+    """True when ``platform_toolsets.<platform>`` holds an explicitly saved LIST (even ``[]``),
+    or ``agent.strict_platform_toolsets`` is set (unlisted platforms fail closed to ``[]``).
 
     ``_get_platform_tools``'s ``explicitly_configured`` flag without re-running the resolver
     (post-coercion, so a list-literal string counts too): an unset key or a non-list value
-    falls back to the platform default. Callers use this to tell an explicit zero-tool
-    selection (fail closed, #82010) from an absent one ("no restriction").
+    falls back to the platform default unless strict mode is active. Callers use this to tell
+    an explicit zero-tool selection (fail closed, #82010) from an absent one ("no restriction").
     """
+    from toolsets import strict_platform_toolsets
+
+    if strict_platform_toolsets(config):
+        return True
     platform_toolsets = config.get("platform_toolsets") or {}
     raw = platform_toolsets.get(platform)
     return isinstance(_coerce_platform_toolsets_value(raw, platform), list)
 
 
 def _get_platform_tools(config: dict, platform: str, *, include_default_mcp_servers: bool = True) -> set[str]:
-    """Resolve which individual toolset names are enabled for a platform."""
+    """Resolve which individual toolset names are enabled for a platform.
+
+    A platform the profile does not list falls back to its default composite, which for a plugin platform is the whole
+    core bundle. ``agent.strict_platform_toolsets`` turns that fallback into an empty set (no native, plugin or MCP
+    toolsets), so a restricted profile cannot gain tools on a platform it never named."""
+    from toolsets import config_toolset_names, register_config_toolsets, strict_platform_toolsets
+
+    register_config_toolsets(config)  # so ``custom_toolsets`` names listed for the platform resolve
     platform_toolsets = config.get("platform_toolsets") or {}
+    if platform_toolsets.get(platform) is None and strict_platform_toolsets(config):
+        return set()
     toolset_names = _coerce_platform_toolsets_value(platform_toolsets.get(platform), platform)
     # An explicitly saved list (even a composite like ``hermes-discord``) is an opt-in to the platform's
     # native default-off toolsets — see _default_off_toolsets.
@@ -579,6 +594,8 @@ def _get_platform_tools(config: dict, platform: str, *, include_default_mcp_serv
     # platform default). See #35527.
     explicitly_configured = isinstance(toolset_names, list)
     if not explicitly_configured:
+        if strict_platform_toolsets(config):
+            return set()
         toolset_names = [_platform_default_toolset(platform)]
     # YAML may parse bare numeric names (``12306:``) as int; normalise so sorted() never mixes types.
     toolset_names = [str(ts) for ts in toolset_names]
@@ -605,14 +622,16 @@ def _get_platform_tools(config: dict, platform: str, *, include_default_mcp_serv
     configurable_keys = _configurable_keys()
     plugin_ts_keys = _get_plugin_toolset_keys()
     platform_default_keys = _platform_default_keys()
+    custom_ts_keys = config_toolset_names()
     # Plugin toolsets are first-class on a saved list: ``[hermes-cli, a2a]`` must survive filtering.
     # Plugin-provided toolsets are first-class on a platform-toolsets list — explicit config like
     # ``[hermes-cli, a2a]`` must survive filtering just like a built-in configurable toolset would. See
     # issue #81163.
     explicit_known_keys = configurable_keys | plugin_ts_keys
 
-    if any(ts in explicit_known_keys for ts in toolset_names):
-        enabled_toolsets = _explicit_toolsets(toolset_names, explicit_known_keys, config, platform, explicitly_configured)
+    if any(ts in explicit_known_keys or ts in custom_ts_keys for ts in toolset_names):
+        enabled_toolsets = _explicit_toolsets(
+            toolset_names, explicit_known_keys | custom_ts_keys, config, platform, explicitly_configured)
     else:
         enabled_toolsets = _composite_toolsets(toolset_names, platform, explicitly_configured)
 

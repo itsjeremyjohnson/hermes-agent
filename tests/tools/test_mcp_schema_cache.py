@@ -27,6 +27,17 @@ class TestConfigFingerprint:
             {**base, "tools": {"include": ["a"]}}
         )
 
+    def test_changes_when_the_tool_policy_changes(self):
+        """A cache entry is only valid for the tool policy it was written under: an empty allowlist is not the
+        absence of one, and the resources/prompts switches decide which utility tools the entry carries."""
+        base = {"command": "npx", "args": []}
+        policies = [
+            {}, {"include": []}, {"include": ["a"]}, {"exclude": ["a"]},
+            {"resources": False}, {"prompts": False}, {"resources": False, "prompts": False},
+        ]
+        fingerprints = {msc.config_fingerprint({**base, "tools": policy}) for policy in policies}
+        assert len(fingerprints) == len(policies)
+
     def test_ignores_non_connection_keys(self):
         base = {"command": "npx", "args": []}
         assert msc.config_fingerprint(base) == msc.config_fingerprint(

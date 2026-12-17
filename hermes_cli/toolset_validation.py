@@ -80,18 +80,19 @@ def _platform_default_is_valid(
 
 def saved_toolset_resolver(config: dict) -> Callable[[str], bool]:
     """``is_valid_toolset`` for a saved ``platform_toolsets`` list, mirroring what
-    ``tools_config._get_platform_tools`` lets through: registered toolsets, any configured MCP server by
-    its ``mcp-<server>`` toolset name or bare alias (neither is registered before MCP discovery; a
-    disabled server is inactive, not a typo), ``hermes-<platform>`` plugin-platform bundles and the
-    ``no_mcp`` sentinel. The manifest scan and the plugin lookup (which may run plugin discovery)
-    happen only for a name the cheaper checks cannot place."""
+    ``tools_config._get_platform_tools`` lets through: registered and config-declared custom toolsets,
+    any configured MCP server by its ``mcp-<server>`` toolset name or bare alias (neither is registered
+    before MCP discovery; a disabled server is inactive, not a typo), ``hermes-<platform>`` plugin-platform
+    bundles and the ``no_mcp`` sentinel. The manifest scan and the plugin lookup (which may run plugin
+    discovery) happen only for a name the cheaper checks cannot place."""
     from functools import cache
 
-    from toolsets import validate_toolset
+    from toolsets import declared_custom_toolsets, validate_toolset
 
     mcp_servers = config.get("mcp_servers")
     servers = {str(name) for name in mcp_servers} if isinstance(mcp_servers, dict) else set()
     known = servers | {f"mcp-{name}" for name in servers} | {"no_mcp"}
+    known.update(declared_custom_toolsets(config))
 
     @cache
     def platform_bundles() -> frozenset:

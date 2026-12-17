@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 import time
-from typing import Iterable, Optional
+from typing import Optional
 from tools.mcp_tool_errors import _is_method_not_found_error
 from tools.mcp_tool_schema import mcp_prefixed_tool_name
 from tools.mcp_tool_common import _core
@@ -120,12 +120,23 @@ class MCPServerHealthMixin:
                 logger.exception("Error in MCP message handler for '%s'", self.name)
         return _handler
 
-    def _deregister_owned(self, tool_names: Iterable[str]) -> None:
-        """Deregister *tool_names* this server's toolset still owns (never a colliding name owned by another server)."""
-        from tools.registry import registry
-        for tool_name in tool_names:
-            if registry.get_toolset_for_tool(tool_name) == f"mcp-{self.name}":
-                _registration._deregister_mcp_tool_all_scopes(self, tool_name)
+    async def _apply_tool_policy(self, tools_block: Optional[dict]) -> None:
+        """Re-register this connected server's tools under *tools_block* (the ``tools`` config block:
+        include/exclude/resources/prompts), dropping tools the policy no longer allows and adding ones it now does.
+        Serialized with ``_refresh_tools`` by the same lock, and synchronous after it, so a ``list_changed`` refresh
+        never interleaves."""
+        async with self._refresh_lock:
+            old_tool_names = set(self._registered_tool_names)
+            self._config = {k: v for k, v in self._config.items() if k != "tools"}
+            if tools_block is not None:
+                self._config["tools"] = tools_block
+            registered_names = _registration._register_server_tools(self.name, self, self._config)
+            # The policy is the owning profile's: drop disallowed tools from its overlay only. A profile that
+            # adopted this connection registered under its own policy and keeps those tools (all-scope removal
+            # is for tools the server itself stopped offering, ``_refresh_tools``).
+            still_adopted = _registration._deregister_mcp_tools_in_owner_scope(
+                self, old_tool_names - set(registered_names))
+            self._registered_tool_names = sorted(set(registered_names) | still_adopted)
 
     async def _refresh_tools(self):
         """Re-fetch tools on ``tools/list_changed`` and update the registry. The lock serializes rapid-fire
@@ -149,13 +160,22 @@ class MCPServerHealthMixin:
                 new_mcp_tools = await _core._paginate_full_list(session.list_tools, "tools", self.name)
             # Remove only stale names first — no nuke-and-repave: live turns may hold tool-call
             # IDs pointing at existing handlers; in-place replacement avoids "not connected" races.
-            self._deregister_owned(old_tool_names - {mcp_prefixed_tool_name(self.name, tool.name) for tool in new_mcp_tools})
+            # A tool the server stopped offering leaves every profile that registered it (owner and adopters).
+            vanished = old_tool_names - {mcp_prefixed_tool_name(self.name, tool.name) for tool in new_mcp_tools}
+            _registration._deregister_mcp_tools_in_recorded_scopes(self, vanished)
             # Re-register; a raw name can become ambiguous after normalization without changing
             # its normalized name, so also drop old entries the final registration no longer owns.
+            # A name the owner's policy still allows but registration rejected (a normalization
+            # collision) fails closed in every profile. A name only the owner's policy excludes is the
+            # owner's drop alone; an adopter's surviving registration stays tracked for teardown.
             self._tools = new_mcp_tools
             registered_names = _registration._register_server_tools(self.name, self, self._config)
-            self._deregister_owned(old_tool_names - set(registered_names))
-            self._registered_tool_names = registered_names
+            allowed = _registration._make_tool_filter(self.name, self._config)
+            policy_allowed = {mcp_prefixed_tool_name(self.name, tool.name) for tool in new_mcp_tools if allowed(tool.name)}
+            unregistered = old_tool_names - set(registered_names) - vanished
+            _registration._deregister_mcp_tools_in_recorded_scopes(self, unregistered & policy_allowed)
+            still_adopted = _registration._deregister_mcp_tools_in_owner_scope(self, unregistered - policy_allowed)
+            self._registered_tool_names = sorted(set(registered_names) | still_adopted)
             new_tool_names = set(registered_names)
             changes = [f"{label}: {', '.join(sorted(names))}" for label, names in
                        (("added", new_tool_names - old_tool_names), ("removed", old_tool_names - new_tool_names)) if names]
@@ -205,8 +225,9 @@ class MCPServerHealthMixin:
 
         Called from the keepalive success path (session survived a full keepalive interval — for
         stdio without a keepalive, a full default interval idle with the child alive) and the
-        tool-call success path. See #62212.
+        tool-call success path. See #62212. Proof also ends an HTTP 429 run.
         """
+        self._rate_limited_since = None
         if self._session_proven:
             return
         self._session_proven = True

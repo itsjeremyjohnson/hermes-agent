@@ -10,7 +10,7 @@ def test_invalid_url_error_masks_query_credentials(param):
     with pytest.raises(InvalidMcpUrlError) as exc:
         _validate_remote_mcp_url("srv", f"ftp://mcp.example.com/mcp?{param}={secret}")
     assert secret not in str(exc.value)
-    assert "mcp.example.com" in str(exc.value)
+    assert "<redacted-url>" in str(exc.value)
 
 
 def test_invalid_url_error_masks_userinfo():

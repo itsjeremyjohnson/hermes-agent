@@ -8,12 +8,27 @@ import logging
 import time
 from dataclasses import dataclass
 from typing import Optional
-from tools.mcp_tool_common import _core, _get_lifecycle_seconds, _jittered, _resolve_tool_timeout
+from urllib.parse import urlsplit, urlunsplit
+from tools.mcp_tool_common import _core, _get_lifecycle_seconds, _jittered, _rate_limit_grace_active, _resolve_tool_timeout
 from tools import mcp_tool_errors as _errors
 from tools import mcp_tool_registration as _registration
 from tools import mcp_tool_sampling as _sampling
 
 logger = logging.getLogger("tools.mcp_tool")
+
+
+def _keepalive_failure_detail(exc: BaseException, rejection: dict) -> str:
+    """``str(root cause)`` of a failed keepalive probe. When the SDK folded an HTTP rejection into its
+    opaque -32603, the status the recorder hook saw during the probe is appended (e.g. a 429 that
+    otherwise reads only "Server returned an error response"). That text is a mark_suspect reason and a
+    WARNING on every failed probe, so the appended URL drops its query and userinfo and the body is never
+    shown: the recorder truncates it, and a cut inside a quoted credential defeats the redactors. A
+    non-opaque error is returned unchanged."""
+    if rejection:
+        parts = urlsplit(rejection["url"])
+        rejection = {**rejection, "body": "",
+                     "url": urlunsplit((parts.scheme, parts.netloc.rpartition("@")[2], parts.path, "", ""))}
+    return _errors._describe_http_failure(exc, rejection)
 
 
 @dataclass
@@ -133,12 +148,23 @@ class MCPServerRunMixin:
                         continue
                     try:
                         async with self._rpc_lock:
+                            # The recorder keeps the last rejection for the whole transport attempt;
+                            # one from an earlier tool call must not explain this probe. Clear IN
+                            # PLACE: the client's response hook holds this dict object.
+                            self._http_rejection.clear()
                             await self._keepalive_probe()
                     except Exception as exc:
                         root = _errors._unwrap_exception_group(exc)
+                        detail = _keepalive_failure_detail(exc, self._http_rejection)
                         logger.warning("MCP server '%s' keepalive failed, triggering reconnect (state: connected → "
-                                       "degraded): %s: %s", self.name, type(root).__name__, root)
-                        self.mark_suspect(f"keepalive failed: {type(root).__name__}: {root}")
+                                       "degraded): %s: %s", self.name, type(root).__name__, detail)
+                        self.mark_suspect(f"keepalive failed: {type(root).__name__}: {detail}")
+                        if is_http and self._http_rejection.get("status") == 429:
+                            # Only this teardown's clean return is exempt from the rapid-drop charge.
+                            self._rate_limit_reconnect = self._note_rate_limit()
+                            # Reuse the rapid-drop budget and jitter; shutdown must not wait out a 429.
+                            delay = _jittered(min(2 ** self._reconnect_retries, _core._MAX_BACKOFF_SECONDS))
+                            await asyncio.wait({shutdown_task}, timeout=delay)
                         self._reconnect_event.set()
                         break
                     # Survived a full keepalive interval: real proof of health.
@@ -170,6 +196,31 @@ class MCPServerRunMixin:
         self._reconnect_event.clear()
         return "reconnect"
 
+    def _is_rate_limit_failure(self, root: BaseException) -> bool:
+        """This transport attempt failed on an HTTP 429: an HTTP status error, or the
+        ConnectionError the Streamable HTTP transport raises naming the 429 its recorder saw
+        this attempt. A 429 recorded earlier on a session that later failed otherwise does not
+        count, because that error does not name it."""
+        if getattr(getattr(root, "response", None), "status_code", None) == 429:
+            return True
+        return self._http_rejection.get("status") == 429 and "(HTTP 429 from " in str(root)
+
+    def _note_rate_limit(self) -> bool:
+        """Start or continue an unbroken run of HTTP 429s; True while it is inside the grace
+        window, where it charges no reconnect budget and the tools stay offered.
+        The first 429 of a run logs one WARNING. The run ends on a non-429 transport failure, a
+        clean return not caused by a keepalive 429, a park, or a proven session. A parked server
+        starts no run: its tools are already gone, so a self-probe 429 re-parks as before."""
+        if self._was_parked:
+            self._rate_limited_since = None
+            return False
+        if self._rate_limited_since is None:
+            self._rate_limited_since = time.monotonic()
+            logger.warning("MCP server '%s' is rate limiting this client (HTTP 429); keeping its tools offered and "
+                           "reconnecting with backoff for up to %ds before the reconnect budget applies "
+                           "(state: degraded)", self.name, _core._RATE_LIMIT_GRACE_SECONDS)
+        return _rate_limit_grace_active(self)
+
     def _log_park(self, msg: str, *args) -> None:
         """Park chatter control (#115713): re-parking a server that never revived is not a state
         transition — ``hermes mcp list`` already surfaces the parked state, so one identical
@@ -194,6 +245,7 @@ class MCPServerRunMixin:
         self-probe — the failure is a provably unwinnable resource conflict (a duplicate instance
         holds a single-writer resource), so only an explicit reconnect can revive it."""
         self._was_parked = True
+        self._rate_limited_since = None
         self._park_reason = revival_reason
         self._park_quiet = quiet
         self._deregister_tools()
@@ -402,6 +454,10 @@ class MCPServerRunMixin:
             return await self._wait_for_reconnect_or_shutdown() != "shutdown"
         # Per-cycle chatter stays DEBUG; WARNINGs mark state transitions.
         logger.debug("MCP server '%s': reconnecting (OAuth recovery or manual refresh)", self.name)
+        # Only a reconnect a keepalive 429 asked for continues an HTTP 429 run.
+        rate_limited, self._rate_limit_reconnect = self._rate_limit_reconnect, False
+        if not rate_limited:
+            self._rate_limited_since = None
         # A clean return is NOT proof of health (a flapper handshakes fine, then drops). Only a
         # PROVEN session clears the budget; a teardown race is recovery, never a park charge.
         # A clean transport return means a session was established and then asked to rebuild (auth recovery
@@ -416,6 +472,9 @@ class MCPServerRunMixin:
             self._teardown_race, budget.backoff = False, 1.0
         elif self._session_proven:
             self._reconnect_retries, budget.backoff = 0, 1.0
+        elif rate_limited and _rate_limit_grace_active(self):
+            logger.debug("MCP server '%s': reconnect during an HTTP 429 run; not charging the rapid-drop "
+                         "budget", self.name)
         else:
             self._reconnect_retries += 1
             if self._reconnect_retries > _core._MAX_RECONNECT_RETRIES:
@@ -463,6 +522,10 @@ class MCPServerRunMixin:
         # Unwrap anyio TaskGroup wrappers: the group's str() hides the root cause.
         root = _errors._unwrap_exception_group(exc)
         failure_class = _errors._classify_mcp_failure(root)
+        # Any failure but an HTTP 429 ends a 429 run, on every branch below.
+        rate_limited, self._rate_limit_reconnect = self._is_rate_limit_failure(root), False
+        if not rate_limited:
+            self._rate_limited_since = None
         if self._is_recycled_stdio():
             logger.warning("MCP server '%s': lazy reconnect after stdio recycle failed, marking unavailable "
                            "while retrying: %s: %s", self.name, type(root).__name__, root)
@@ -483,6 +546,11 @@ class MCPServerRunMixin:
             return False
         if failure_class == "permanent":
             return await self._on_permanent_error(root, budget)
+        if rate_limited and self._note_rate_limit():
+            logger.debug("MCP server '%s' still rate limited (HTTP 429), reconnecting in %.0fs without charging "
+                         "the reconnect budget", self.name, budget.backoff)
+            await self._backoff_sleep(budget)
+            return not self._shutdown_event.is_set()
         self._reconnect_retries += 1
         if self._reconnect_retries > _core._MAX_RECONNECT_RETRIES:
             self._log_park(

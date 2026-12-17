@@ -1093,3 +1093,37 @@ class TestLightpandaPostSetup:
         # Not in the forced-setup gate: a missing binary must not nag every
         # user who toggles the browser toolset.
         assert "lightpanda" not in _POST_SETUP_INSTALLED
+
+
+@pytest.fixture
+def plugin_platform():
+    """A gateway platform that a plugin registers, which ``platform_toolsets`` of a profile does not know about.
+    Tool search stays off so the offered tools keep their own names."""
+    from gateway.platform_registry import PlatformEntry, platform_registry
+    from hermes_constants import get_hermes_home
+
+    (get_hermes_home() / "config.yaml").write_text("tools:\n  tool_search:\n    enabled: 'off'\n", encoding="utf-8")
+    platform_registry.register(PlatformEntry(
+        name="plugchat", label="Plugchat", adapter_factory=lambda cfg: None, check_fn=lambda: True))
+    yield "plugchat"
+    platform_registry.unregister("plugchat")
+
+
+def _emitted_tools(config: dict, platform: str) -> list[str]:
+    """Tool names a session on ``platform`` offers the model: the path gateway and CLI sessions take."""
+    from model_tools import get_tool_definitions
+
+    enabled = sorted(_get_platform_tools(config, platform, include_default_mcp_servers=False))
+    return sorted(tool["function"]["name"] for tool in get_tool_definitions(enabled_toolsets=enabled, quiet_mode=True))
+
+
+def test_strict_platform_toolsets_give_an_unlisted_plugin_platform_no_tools(plugin_platform):
+    listed_elsewhere = {"platform_toolsets": {"cli": ["memory"]}}
+    strict = {**listed_elsewhere, "agent": {"strict_platform_toolsets": True}}
+    # Without strict mode the platform falls back to its wide default bundle, so the empty result below is the setting's.
+    assert (_emitted_tools(strict, plugin_platform), len(_emitted_tools(listed_elsewhere, plugin_platform)) > 10) == ([], True)
+
+
+def test_strict_platform_toolsets_keep_the_tools_a_platform_lists(plugin_platform):
+    config = {"agent": {"strict_platform_toolsets": True}, "platform_toolsets": {plugin_platform: ["memory", "todo"]}}
+    assert _emitted_tools(config, plugin_platform) == ["memory", "todo_list"]

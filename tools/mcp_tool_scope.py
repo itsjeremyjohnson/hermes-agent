@@ -16,7 +16,9 @@ whose own scope has none.
 
 from __future__ import annotations
 
-from typing import Optional, Tuple, Union
+import functools
+from contextlib import contextmanager
+from typing import Callable, Optional, Tuple, Union
 
 from tools.mcp_tool_common import _core
 
@@ -48,12 +50,65 @@ def _key_visible_in_scope(key: ServerKey, scope: Optional[str]) -> bool:
     return _key_scope(key) == scope or scope in _core._server_tool_scopes.get(key, ())
 
 
+def _scope_holds(name: str, scope: Optional[str]) -> bool:
+    """Whether *scope* (None: the bare, unscoped key) has connection state of its own for *name*
+    (live, lazily registered or connecting), or adopted a shared connection. Lock-free read:
+    callers may hold ``_core._lock``."""
+    own = _server_key(name, scope, current=False)
+    if own in _core._servers or own in _core._lazy_server_configs or own in _core._server_connecting:
+        return True
+    return scope is not None and any(scope in scopes and _key_name(key) == name
+                                     for key, scopes in list(_core._server_tool_scopes.items()))
+
+
+def _owner_scope(name: str) -> Optional[str]:
+    """The registry scope that owns *name* for the current caller.
+
+    A session tool scope (an ACP/T3 editor session) adds the editor's own servers to the profile's;
+    it does not replace them. A name the session holds nothing for, while its profile holds it,
+    belongs to the profile. Editor servers are named per session
+    (``gateway.session_local_mcp._server_names``), so a profile server never shadows one.
+    """
+    scope = _core._mcp_registry_scope()
+    from tools.registry import current_session_tool_scope
+    if scope is None or scope != current_session_tool_scope() or _scope_holds(name, scope):
+        return scope
+    profile = _core._profile_registry_scope()
+    return profile if _scope_holds(name, profile) else scope
+
+
+@contextmanager
+def _owning_scope(name: str):
+    """Run a call to *name* in the scope that owns it: with the session tool scope unbound when the
+    server is the profile's, so its connection, trust, cost, breaker and reconnect bookkeeping all
+    land under the profile and a session teardown never claims it."""
+    from tools.registry import current_session_tool_scope, session_tool_scope
+    session = current_session_tool_scope()
+    if session is None or _owner_scope(name) == session:
+        yield
+        return
+    with session_tool_scope(None):
+        yield
+
+
+def _bind_owning_scope(name: str, handler: Callable) -> Callable:
+    """*handler* for a tool of server *name*, run in the scope that owns that server. The handler
+    factories in ``tools.mcp_tool_handlers`` apply it, so every entry point gets it."""
+    @functools.wraps(handler)
+    def run(*args, **kwargs):
+        with _owning_scope(name):
+            return handler(*args, **kwargs)
+    return run
+
+
 def _resolve_server_key(name: str, scope: Optional[str] = None, *, current: bool = True) -> ServerKey:
     """The connection key a call to *name* from *scope* must use: the scope's own connection
     (live, connecting or lazily registered) when it has one, else a shared connection it
-    adopted, else its own (not yet existing) key so bookkeeping lands under this scope."""
+    adopted, else its own (not yet existing) key so bookkeeping lands under this scope. With
+    *current*, a profile server read from inside a session tool scope resolves to the profile's
+    (``_owner_scope``)."""
     if scope is None and current:
-        scope = _core._mcp_registry_scope()
+        scope = _owner_scope(name)
     own = _server_key(name, scope, current=False)
     if scope is None or own in _core._servers or own in _core._lazy_server_configs:
         return own

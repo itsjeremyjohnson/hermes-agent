@@ -10,6 +10,7 @@ from hermes_constants import get_hermes_home, translate_cwd_for_wsl_backend, win
 
 import copy
 import json
+from types import SimpleNamespace
 import logging
 import os
 import re
@@ -114,6 +115,21 @@ def _expand_acp_enabled_toolsets(toolsets: list[str] | None = None,
     return list(dict.fromkeys(names))
 
 
+def _output_cap_from_config(raw: Any) -> int | None:
+    """``agent.max_output_tokens`` as a positive int; ``None`` (no cap, as before) when unset or
+    malformed. Booleans are refused (they subclass int)."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        cap = int(raw)
+    except (TypeError, ValueError):
+        cap = 0
+    if cap > 0:
+        return cap
+    logger.warning("Ignoring agent.max_output_tokens=%r: expected a positive integer", raw)
+    return None
+
+
 def _parse_model_config(mc: Any) -> dict:
     """Decode a persisted model_config JSON blob; ``{}`` when absent/invalid/non-dict."""
     try:
@@ -201,12 +217,48 @@ class SessionState:
     # a prompt claims the turn mid-mutation.
     command_op: bool = False
     queued_prompts: list[str] = field(default_factory=list)
+    # One queue drainer per session (``HermesACPAgent._drain_queued_prompts``): a second one
+    # could pop a later prompt while the first awaits the echo of an earlier one.
+    draining: bool = False
     runtime_lock: Any = field(default_factory=threading.Lock)
     current_prompt_text: str = ""
     interrupted_prompt_text: str = ""
     # Per-session allocator for ACP assistant messageIds (lazily created by
     # the server so streamed chunks group into distinct assistant replies).
     message_ids: Any = None
+
+
+# What custom runtimes send when no credential resolved (keyless local servers). The resolver has
+# no shared constant for it.
+_NOAUTH_PLACEHOLDER = "no-key-required"
+
+
+def _named_custom_runtime(requested_provider: str | None, base_url: str | None, model: str | None) -> dict | None:
+    """Runtime of the named entry behind a requested bare ``custom`` label that failed to resolve on its
+    own, or resolved only to the keyless placeholder.
+
+    Session rows store the agent's resolved provider, which for a named custom provider is the bare
+    label, and that label carries no credentials of its own. Recovery uses the saved endpoint, else
+    the model or configured provider, and declines unless that evidence names exactly one account
+    and its slug resolves back to that account's endpoint, so the conversation and its credentials
+    never move to another endpoint or account.
+    """
+    if str(requested_provider or "").strip().lower() != "custom":
+        return None
+    try:
+        from hermes_cli.runtime_provider import (
+            _normalize_base_url_for_match, recover_custom_account, resolve_runtime_provider)
+        account = recover_custom_account(base_url=base_url, model=model)
+        if not account:
+            return None
+        slug, endpoint = account
+        runtime = resolve_runtime_provider(requested=slug, target_model=model)
+    except Exception:
+        logger.debug("custom provider identity recovery failed", exc_info=True)
+        return None
+    if _normalize_base_url_for_match(runtime.get("base_url")) != endpoint:
+        return None
+    return runtime if runtime.get("requested_provider") else {**runtime, "requested_provider": slug}
 
 
 class SessionManager:
@@ -347,6 +399,18 @@ class SessionManager:
         if state is not None:
             self._persist(state)
 
+    def running_session_ids(self) -> list[str]:
+        """Ids of sessions with a turn in flight, for shutdown diagnostics.
+
+        Lock-free: a signal handler calls it on the main thread, which may have been
+        interrupted while holding ``_lock``. The copy is a single C-level call; a resize
+        racing it yields an empty answer rather than a raise."""
+        try:
+            states = list(self._sessions.values())
+        except RuntimeError:
+            return []
+        return [state.session_id for state in states if state.is_running]
+
     def end_all_sessions(self, end_reason: str = "acp_disconnect") -> int:
         """Stamp ``ended_at`` on every live session (#118216).
 
@@ -431,15 +495,40 @@ class SessionManager:
         # Ensure model is a plain string (not a MagicMock or other proxy).
         model_str = str(state.model) if state.model else None
         session_meta = {"cwd": state.cwd}
+        on_fallback = getattr(state.agent, "_fallback_activated", False) is True
+        primary = getattr(state.agent, "_primary_runtime", None)
+        # A turn that activated a fallback leaves the agent on the fallback route until the next turn
+        # restores the primary. Persist the primary route when available: the row's model stays the
+        # primary model, and pairing it with the fallback provider would restore the session on the
+        # wrong route.
+        use_primary = on_fallback and isinstance(primary, dict)
+        route = (
+            SimpleNamespace(**{k: primary.get(k) for k in ("provider", "base_url", "api_mode", "requested_provider")})
+            if use_primary else state.agent
+        )
         for key in ("provider", "base_url", "api_mode"):
             # Prefer the route's named form (``custom:<name>``) for provider: the bare kind a
             # named custom provider leaves on agent.provider cannot be re-resolved on resume (#139908).
+            # A fallback without a primary snapshot keeps its own provider rather than inheriting the build-time route.
             if key == "provider":
-                value = getattr(state.agent, "provider_route", None) or getattr(state.agent, key, None)
+                route_val = None if on_fallback else getattr(state.agent, "provider_route", None)
+                value = route_val or getattr(route, key, None)
             else:
-                value = getattr(state.agent, key, None)
+                value = getattr(route, key, None)
             if isinstance(value, str) and value.strip():
                 session_meta[key] = value.strip()
+
+        # A named endpoint's runtime provider is bare ``custom``; persist the requested ``custom:<name>``
+        # so restore resolves that entry and the ACP picker keeps its identity. A fallback keeps its own
+        # unless persisting the primary runtime snapshot.
+        requested = str(
+            (getattr(route, "requested_provider", None) if use_primary else None)
+            or ("" if on_fallback and not use_primary else getattr(state.agent, "_acp_requested_provider", "") or "")
+            or ("" if on_fallback and not use_primary else getattr(state.agent, "provider_route", "") or "")
+        ).strip()
+        if (session_meta.get("provider") == "custom" and (not on_fallback or use_primary)
+                and requested.startswith("custom:") and requested[7:].strip()):
+            session_meta["provider"] = requested
 
         try:
             if persistence.sessions.get(state.session_id) is None:
@@ -594,7 +683,8 @@ class SessionManager:
 
         from run_agent import AIAgent
         from agent.skill_utils import parse_config_string_list
-        from hermes_cli.config import load_config
+        from hermes_cli.config import load_config, resolve_turn_limit
+        from hermes_cli.fallback_config import get_fallback_chain
         from hermes_cli.runtime_provider import resolve_runtime_provider
         from hermes_cli.tools_config import _get_platform_tools, enabled_mcp_server_names
         from hermes_constants import resolve_reasoning_config
@@ -614,36 +704,51 @@ class SessionManager:
             resolved = _get_platform_tools(config, "acp")
             mcp_servers = resolved & enabled_mcp_server_names(config)
             enabled_toolsets = _expand_acp_enabled_toolsets(sorted(resolved - mcp_servers), sorted(mcp_servers))
+        agent_cfg = config.get("agent") if isinstance(config.get("agent"), dict) else {}
+        # Opt-in per-profile bounds. ``agent.max_turns`` caps iterations as on the gateway/TUI (unset or
+        # ``unlimited`` keeps sys.maxsize). ``agent.max_output_tokens`` caps every request's output: as
+        # ``_hard_output_cap`` it is the last word on each built request and allows one truncation recovery
+        # per turn; unset keeps the provider default.
+        output_cap = _output_cap_from_config(agent_cfg.get("max_output_tokens"))
         kwargs = {
             "platform": "acp", "quiet_mode": True, "session_id": session_id, "session_db": self._get_db(),
             "persistence": self._get_persistence(),
             "enabled_toolsets": list(enabled_toolsets),
             # agent.disabled_toolsets is subtracted at tool granularity by the agent, as on the CLI/gateway/cron.
             "disabled_toolsets": (list(disabled_toolsets) if disabled_toolsets is not None
-                                  else parse_config_string_list((config.get("agent") or {}).get("disabled_toolsets")) or None),
+                                  else parse_config_string_list(agent_cfg.get("disabled_toolsets")) or None),
             "model": model or default_model,
+            "fallback_model": get_fallback_chain(config) or None,
             "cwd": cwd,
             # Same chokepoint as the CLI/gateway/TUI/cron: without it ``agent.reasoning_effort: none`` never
             # reaches an ACP session and the transport applies its default effort (a 400 on non-reasoning
             # models). Resolved against the session's model so per-model overrides apply.
             "reasoning_config": resolve_reasoning_config(config, model or default_model),
+            "max_iterations": resolve_turn_limit(agent_cfg.get("max_turns")),
         }
+        if output_cap is not None:
+            kwargs["max_tokens"] = output_cap
         resolve_error: Exception | None = None
         # A persisted row can carry a named custom endpoint downgraded to the bare kind
         # (`custom`) plus its base_url (#142714): bare custom resolves credentialless, so
-        # map the recorded endpoint back to the configured identity it came from first —
-        # those rows then restore onto the endpoint they used instead of failing closed.
+        # map the recorded endpoint/model back to the configured identity it came from only
+        # when the evidence names one unambiguous account — otherwise fail closed.
         requested = requested_provider or config_provider
-        if requested == "custom" and base_url:
-            from hermes_cli.runtime_provider_custom import find_custom_provider_identity
-            try:
-                requested = find_custom_provider_identity(base_url) or requested
-            except Exception:
-                logger.debug("ACP session could not map its recorded base_url back to a "
-                             "named custom provider", exc_info=True)
+        target_model = (model or default_model) or None
         try:
-            runtime = resolve_runtime_provider(
-                requested=requested, target_model=(model or default_model) or None)
+            runtime = _named_custom_runtime(requested_provider, base_url, target_model)
+            if runtime is not None:
+                requested = runtime.get("requested_provider") or requested
+            else:
+                runtime = resolve_runtime_provider(requested=requested, target_model=target_model)
+                # ``model.base_url`` gives bare ``custom`` the endpoint but not a key the named entry
+                # holds in key_env or key_cmd. A heal that finds no key either keeps the bare runtime.
+                if runtime.get("api_key") == _NOAUTH_PLACEHOLDER:
+                    named = _named_custom_runtime(
+                        requested_provider, base_url or runtime.get("base_url"), target_model)
+                    if named and named.get("api_key") != _NOAUTH_PLACEHOLDER:
+                        runtime = named
+                        requested = runtime.get("requested_provider") or requested
             # The resolved key belongs to the resolved endpoint: a recorded base_url on another
             # origin (a row stamped by an earlier fallback build, #142714) would send it there.
             if base_url and runtime.get("base_url") and not _same_origin(base_url, runtime["base_url"]):
@@ -651,7 +756,8 @@ class SessionManager:
                                "endpoint %s; using the resolved one", session_id, base_url, runtime["base_url"])
                 base_url, api_mode = None, None
             kwargs.update({
-                "provider": runtime.get("provider"), "api_mode": api_mode or runtime.get("api_mode"),
+                "provider": runtime.get("provider"), "requested_provider": runtime.get("requested_provider"),
+                "api_mode": api_mode or runtime.get("api_mode"),
                 "base_url": base_url or runtime.get("base_url"), "api_key": runtime.get("api_key"),
                 "credential_pool": runtime.get("credential_pool"),
                 "command": runtime.get("command"), "args": list(runtime.get("args") or []),
@@ -681,6 +787,8 @@ class SessionManager:
 
         try:
             agent = AIAgent(**kwargs)
+            if output_cap is not None:
+                agent._hard_output_cap = output_cap
         except Exception as exc:
             # The bare-AIAgent fallback dies with "No LLM provider configured. Run `hermes setup`" on a
             # machine that is configured and was working a call earlier; the swallowed resolution
@@ -704,4 +812,7 @@ class SessionManager:
         route = str(requested or config_provider or "").strip()
         if route and kwargs.get("provider") == "custom":
             agent.provider_route = route
+        # The ACP model picker keys a named endpoint by this ``custom:<name>`` identity where the runtime
+        # reports bare ``custom``.
+        agent._acp_requested_provider = route.lower()
         return agent

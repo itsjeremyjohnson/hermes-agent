@@ -16,7 +16,7 @@ from hermes_platform import declaration
 from tools.registry import invalidate_check_fn_cache, tool_error
 from tools.ansi_strip import strip_unicode_tags, strip_unicode_tags_deep
 from tools.thread_context import capture_thread_callbacks
-from tools.mcp_tool_common import _exc_str, _sanitize_error, exact_mcp_identifier, mcp_field, _core
+from tools.mcp_tool_common import _exc_str, _rate_limit_grace_active, _sanitize_error, exact_mcp_identifier, mcp_field, _core
 from tools import mcp_tool_loop as _loop
 from tools.mcp_tool_content import (
     _MCP_HARD_RESULT_CAP_CHARS, _cache_mcp_audio_block, _cache_mcp_image_block, _mcp_result_with_native_images,
@@ -354,6 +354,12 @@ def _acquire_call_server(server_name: str, tool_timeout: float):
     wait = min(5.0, float(tool_timeout or 5.0))
     if server and (server.session or _loop._wait_for_server_session_ready(server, timeout=wait)):
         return server, None
+    if server and _rate_limit_grace_active(server):
+        # No breaker strike and no reconnect request: either would add load to a server that asked
+        # for less, and the run loop is already backing off.
+        return None, tool_error(f"MCP server '{server_name}' is rate limiting requests (HTTP 429); Hermes is "
+                                f"reconnecting with backoff. This tool is still available: retry this call in "
+                                f"about a minute.")
     _core._bump_server_error(server_name)
     if server and _loop._signal_reconnect(server):
         return None, tool_error(f"MCP server '{server_name}' transport is down; reconnect requested. Do NOT retry this "
@@ -953,7 +959,9 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
                 charge.refund()
         # Off the MCP loop on purpose: image prep is CPU work (bounded vision pool) that must not stall other servers' I/O.
         return _mcp_result_with_native_images(text, image_paths) if native_images and not _result_is_error(text) else text
-    return _handler
+    from tools.mcp_tool_scope import _bind_owning_scope
+    # Every entry (the registry and plugins' ``ctx.call_mcp``) runs in the scope that owns the server.
+    return _bind_owning_scope(server_name, _handler)
 
 
 def _make_utility_handler(op: str, log_label: str, rpc, render, required: Optional[str] = None):
@@ -977,7 +985,8 @@ def _make_utility_handler(op: str, log_label: str, rpc, render, required: Option
                 server_name, server, op, _call, tool_timeout,
                 (_handle_auth_error_and_retry, _handle_session_expired_and_retry),
                 lambda exc: logger.error("MCP %s/%s failed: %s", server_name, log_label, exc))
-        return _handler
+        from tools.mcp_tool_scope import _bind_owning_scope
+        return _bind_owning_scope(server_name, _handler)
     return _factory
 
 
@@ -1073,7 +1082,8 @@ def _make_check_fn(server_name: str):
         with _core._lock:
             key = _resolve_server_key(server_name)
             server = _core._servers.get(key)
-            return ((server is not None and (server.session is not None or server._is_recycled_stdio()))
+            return ((server is not None and (server.session is not None or server._is_recycled_stdio()
+                                             or _rate_limit_grace_active(server)))
                     or key in _core._lazy_server_configs)
 
     def _check() -> bool:

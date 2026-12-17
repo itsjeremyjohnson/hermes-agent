@@ -320,6 +320,9 @@ _DEFAULT_CONNECT_TIMEOUT = 60    # seconds for initial connection per server
 _MAX_RECONNECT_RETRIES = 5
 _MAX_INITIAL_CONNECT_RETRIES = 3 # retries for the very first connection attempt
 _MAX_BACKOFF_SECONDS = 60
+# An unbroken run of HTTP 429s this short is a rate limit, not a broken server: it backs off
+# without charging the reconnect budget and keeps the server's tools offered.
+_RATE_LIMIT_GRACE_SECONDS = 900
 _RECYCLED_RECONNECT_TIMEOUT = 15.0
 # Parked servers (tools deregistered) self-probe on this cadence: nothing else can revive them.
 _PARKED_RETRY_INTERVAL = 300
@@ -451,6 +454,11 @@ class MCPServerTask(MCPServerRunMixin, MCPServerTransportMixin, MCPServerHealthM
         self._parked_probe_failures: int = 0
         # True while parked with no timed self-probe (single_instance conflict).
         self._park_quiet: bool = False
+        # Monotonic start of the current unbroken run of HTTP 429s; None once a non-429 failure or
+        # a proven session ends it. See _rate_limit_grace_active in mcp_tool_common.
+        self._rate_limited_since: Optional[float] = None
+        # True between a keepalive 429 and the clean return of the teardown it requested.
+        self._rate_limit_reconnect: bool = False
         # In-flight RPC tasks so a deliberate teardown fails them fast; _reconnecting is True
         # during that teardown so _track_inflight_rpc turns the cancel into a retryable error.
         # In-flight RPC bookkeeping (#48069 salvage): user-visible requests registered while running so a
@@ -631,6 +639,13 @@ def _mcp_registry_scope() -> Optional[str]:
     session_scope = current_session_tool_scope()
     if session_scope is not None:
         return session_scope
+    return _profile_registry_scope()
+
+
+def _profile_registry_scope() -> Optional[str]:
+    """The registry scope ``_mcp_registry_scope`` gives with no session tool scope bound: the
+    profile overlay under a multiplexer, else None. An editor session's scope adds to it; a
+    server the session does not hold itself resolves here (``mcp_tool_scope._owner_scope``)."""
     from agent.secret_scope import serves_routed_profile
     if not serves_routed_profile():
         return None

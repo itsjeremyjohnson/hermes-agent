@@ -22,7 +22,7 @@ from tools.registry import (
     CHECK_FN_CACHE_BYPASS, check_fn_cache_epoch, check_fn_cache_scope, check_fn_verdict_window, discover_builtin_tools,
     registry, tool_error)
 from tools.registry import _MAX_TOOL_ERROR_CHARS as _TOOL_ERROR_MAX_LEN
-from toolsets import resolve_toolset, validate_toolset
+from toolsets import register_config_toolsets, resolve_toolset, toolset_definitions_generation, validate_toolset
 from tools.arg_coercion import coerce_tool_args
 from tools.todo_tool import TODO_LEGACY_ALIASES, TODO_SCHEMA
 
@@ -274,9 +274,9 @@ def _tool_defs_cache_key(
     """Memo key for get_tool_definitions, or None when caching must be bypassed.
 
     Covers every argument plus everything that changes the result without one:
-    registry generation, check_fn cache epoch, config.yaml stat signature (dynamic
-    schemas), kanban context, profile scope. check_fn verdicts expire the entry
-    itself (see get_tool_definitions).
+    registry generation, toolset definitions generation, check_fn cache epoch,
+    config.yaml stat signature (dynamic schemas), kanban context, profile scope.
+    check_fn verdicts expire the entry itself (see get_tool_definitions).
     """
     profile_scope = check_fn_cache_scope()
     if profile_scope == CHECK_FN_CACHE_BYPASS:
@@ -290,7 +290,8 @@ def _tool_defs_cache_key(
     from tools.environments.sandbox_scope import hosted_scope
     return (
         registry.current_scope_key(), frozenset(enabled_toolsets) if enabled_toolsets is not None else None,
-        frozenset(disabled_toolsets) if disabled_toolsets else None, registry._generation, cfg_fp,
+        frozenset(disabled_toolsets) if disabled_toolsets else None, registry._generation,
+        toolset_definitions_generation(), cfg_fp,
         bool(os.environ.get("HERMES_KANBAN_TASK")), bool(skip_tool_search_assembly),
         _is_delegated_child_context(), _is_dispatcher_owned_worker(), profile_scope, check_fn_cache_epoch(),
         hosted_scope() is not None,
@@ -332,6 +333,10 @@ def _apply_toolset_selection(tools: set, names: list[str], quiet_mode: bool, *, 
 
 def _select_tool_names(enabled_toolsets: Optional[list[str]], disabled_toolsets: Optional[list[str]], quiet_mode: bool) -> set:
     """Tool names requested by the toolset selection (before check_fn filtering)."""
+    try:
+        register_config_toolsets()  # profile-defined ``custom_toolsets`` must exist before names resolve
+    except Exception:
+        logger.warning("custom_toolsets registration skipped", exc_info=True)
     tools: set = set()
     if enabled_toolsets is not None:
         enabled = list(enabled_toolsets)

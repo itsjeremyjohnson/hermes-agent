@@ -148,6 +148,48 @@ def _deregister_mcp_tool_all_scopes(server, tool_name: str) -> None:
     _restore_server_toolset_alias(key)
 
 
+def _deregister_mcp_tools_in_owner_scope(server, tool_names) -> set[str]:
+    """Deregister *tool_names* of *server* from the owning profile's overlay only; returns the names another
+    profile that adopted the connection still has registered."""
+    from tools.registry import registry
+
+    key = _server_key_for_task(server)
+    toolset = f"mcp-{server.name}"
+    with _core._lock:
+        owner = _core._server_registry_scope(key)
+        adopters = set(_core._server_tool_scopes.get(key, ())) - {owner}
+    still_adopted: set[str] = set()
+    for tool_name in tool_names:
+        entry = registry.snapshot_registration(tool_name, scope=owner)
+        if entry is not None and entry.toolset == toolset:
+            registry.deregister(tool_name, scope=owner)
+        if any(getattr(registry.snapshot_registration(tool_name, scope=s), "toolset", None) == toolset
+               for s in adopters):
+            still_adopted.add(tool_name)
+        else:
+            _forget_mcp_tool_server(tool_name)
+    _restore_server_toolset_alias(key)
+    return still_adopted
+
+
+def _deregister_mcp_tools_in_recorded_scopes(server, tool_names) -> None:
+    """Deregister *tool_names* of *server* from every scope recorded for its connection (the owner and every
+    adopter), wherever this server's toolset still owns the name: the server no longer offers them. Ownership
+    is read per scope, never through the calling thread's registry view."""
+    from tools.registry import registry
+
+    key = _server_key_for_task(server)
+    toolset = f"mcp-{server.name}"
+    with _core._lock:
+        scopes = set(_core._server_tool_scopes.get(key, ())) | {_core._server_registry_scope(key)}
+    for tool_name in tool_names:
+        for scope in scopes:
+            if getattr(registry.snapshot_registration(tool_name, scope=scope), "toolset", None) == toolset:
+                registry.deregister(tool_name, scope=scope)
+        _forget_mcp_tool_server(tool_name)
+    _restore_server_toolset_alias(key)
+
+
 def _restore_server_toolset_alias(key) -> None:
     """Keep the process-global alias while any profile still owns tools of a server with this
     name — including another profile's same-named connection (the alias is per NAME; the

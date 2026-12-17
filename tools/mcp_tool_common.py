@@ -6,6 +6,7 @@ import math
 import os
 import random
 import re
+import time
 from typing import Any, Optional
 
 logger = logging.getLogger("tools.mcp_tool")
@@ -65,6 +66,14 @@ _BACKOFF_JITTER = 0.2            # +/-20%
 def _jittered(seconds: float) -> float:
     """``seconds`` with +/-20% uniform jitter, floored at 0."""
     return max(0.0, seconds * random.uniform(1.0 - _BACKOFF_JITTER, 1.0 + _BACKOFF_JITTER))
+
+
+def _rate_limit_grace_active(server: Any) -> bool:
+    """True while ``server`` is in an unbroken run of HTTP 429s that began less than
+    ``_RATE_LIMIT_GRACE_SECONDS`` ago. The tool check and the call path read it from other
+    threads, so it reads one attribute and tolerates test doubles without it."""
+    since = getattr(server, "_rate_limited_since", None)
+    return isinstance(since, float) and time.monotonic() - since < _core._RATE_LIMIT_GRACE_SECONDS
 
 
 # Credential patterns to strip from error messages: GitHub PAT, OpenAI-style key, Bearer token,
