@@ -105,8 +105,8 @@ def test_restore_of_a_legacy_bare_kind_row_fails_closed(monkeypatch, tmp_path):
         "provider 'custom' resolved without credentials", provider="custom", code="missing_api_key"))
     # The recorded endpoint belongs to no configured custom provider, so the recovery
     # lookup finds nothing and the bare kind stays unresolvable.
-    monkeypatch.setattr("hermes_cli.runtime_provider_custom.find_custom_provider_identity",
-                        lambda _base_url: None)
+    monkeypatch.setattr("hermes_cli.runtime_provider.recover_custom_account",
+                        lambda **_kw: None)
     db = open_persistence(profile_scope(home=tmp_path))
     seed_session(db, "legacy", "acp", model="some-model",
                  model_config={"cwd": str(tmp_path), "provider": "custom",
@@ -124,8 +124,8 @@ def test_restore_recovers_a_bare_kind_row_from_its_recorded_endpoint(monkeypatch
     session restores onto that endpoint instead of refusing to resume — and the next
     persist stores the recovered name, ending the downgrade-retry loop."""
     _patch_resolution(monkeypatch)
-    monkeypatch.setattr("hermes_cli.runtime_provider_custom.find_custom_provider_identity",
-                        lambda _base_url: "custom:gw")
+    monkeypatch.setattr("hermes_cli.runtime_provider.recover_custom_account",
+                        lambda **_kw: ("custom:gw", "http://a/v1"))
     requested: list[str] = []
 
     def _resolve(**kwargs):
@@ -190,8 +190,8 @@ def test_restore_never_pairs_the_resolved_key_with_a_foreign_recorded_endpoint(m
     built = _patch_resolution(monkeypatch, runtime={
         "provider": "custom", "api_mode": "chat_completions", "base_url": "https://api.cheap.test/v1",
         "api_key": "cheap-key", "credential_pool": None, "command": None, "args": []})
-    monkeypatch.setattr("hermes_cli.runtime_provider_custom.find_custom_provider_identity",
-                        lambda _base_url: None)
+    monkeypatch.setattr("hermes_cli.runtime_provider.recover_custom_account",
+                        lambda **_kw: None)
     db = open_persistence(profile_scope(home=tmp_path))
     seed_session(db, "poisoned", "acp", model="some-model",
                  model_config={"cwd": str(tmp_path), "provider": "custom",

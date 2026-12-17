@@ -33,7 +33,8 @@ async def test_new_session_carries_picker_modes_provenance_and_commands(daemon, 
         created = await acp.rpc('session/new', cwd=str(tmp_path), mcpServers=[])
         result = created['result']
         sid = result['sessionId']
-        assert 'local-wire-stub' in result['models']['currentModelId'], result
+        assert result['models']['currentModelId'] == 'default', result
+        assert 'local-wire-stub' in result['models']['availableModels'][0]['name'], result
         assert result['modes']['currentModeId'] == 'default', result
         assert result['_meta']['hermes']['sessionProvenance']['acpSessionId'] == sid, result
         await async_wait_until(lambda: _updates(acp, sid, 'available_commands_update'))
@@ -48,7 +49,8 @@ async def test_new_session_carries_picker_modes_provenance_and_commands(daemon, 
 
         loaded = await acp.rpc('session/load', sessionId=sid, cwd=str(tmp_path), mcpServers=[])
         assert loaded['result']['modes']['currentModeId'] == 'default', loaded
-        assert 'local-wire-stub' in loaded['result']['models']['currentModelId'], loaded
+        assert loaded['result']['models']['currentModelId'] == 'default', loaded
+        assert 'local-wire-stub' in loaded['result']['models']['availableModels'][0]['name'], loaded
 
 
 @pytest.mark.platforms('linux')

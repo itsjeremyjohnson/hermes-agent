@@ -74,6 +74,47 @@ def _map_outcome_to_hermes(outcome: object, *, allowed_option_ids: set[str]) -> 
     return _OPTION_ID_TO_HERMES.get(outcome.option_id, "deny")
 
 
+class PermissionTurnEnded(Exception):
+    """The ACP turn a ``request_permission`` was scoped to has ended; the client was not asked,
+    or refused because it had no turn to show the request in."""
+
+
+def _is_allowed(response: object, options: list[PermissionOption]) -> bool:
+    # Duck-typed like the callers' own allow checks (``outcome == "selected"`` is the wire
+    # discriminator), so the bubble's terminal status always matches the decision taken.
+    outcome = getattr(response, "outcome", None)
+    return getattr(outcome, "outcome", None) == "selected" and any(
+        option.option_id == getattr(outcome, "option_id", None) and option.kind.startswith("allow")
+        for option in options
+    )
+
+
+def make_turn_scoped_request_permission(request_permission_fn: Callable, turn_active: Callable[[], bool]) -> Callable:
+    """Wrap the connection's ``request_permission`` for one ACP turn.
+
+    Async delegated children and background reviews inherit the turn's approval bridges through
+    copied contextvars and can outlive the turn. The check runs on the loop immediately before
+    the request is sent, so a request queued while the turn was live is not sent once it has
+    ended. A refusal or client error that arrives after the turn ended is reported the same way:
+    T3 rejects a request without an active turn. Both raise :class:`PermissionTurnEnded`; an
+    approval the client gave is returned unchanged."""
+
+    async def _request_permission(*, session_id: str, tool_call, options: list[PermissionOption]):
+        if not turn_active():
+            raise PermissionTurnEnded()
+        try:
+            response = await request_permission_fn(session_id=session_id, tool_call=tool_call, options=options)
+        except Exception:
+            if not turn_active():
+                raise PermissionTurnEnded() from None
+            raise
+        if not _is_allowed(response, options) and not turn_active():
+            raise PermissionTurnEnded()
+        return response
+
+    return _request_permission
+
+
 def await_permission(
     request_permission_fn: Callable, loop: asyncio.AbstractEventLoop, session_id: str, *,
     tool_call, options: list[PermissionOption], timeout: float, what: str,
@@ -81,6 +122,7 @@ def await_permission(
 ) -> tuple[object | None, bool]:
     """Schedule ``request_permission`` on ``loop`` from a worker thread and block for the answer.
     Returns ``(response, timed_out)``; ``(None, False)`` when scheduling or the request failed.
+    Re-raises :class:`PermissionTurnEnded` from a turn-scoped ``request_permission_fn``.
 
     Clients materialise the request's ``tool_call`` as a pending bubble, so once the answer is
     in, ``send_update`` (when given) closes it: ``completed`` for an allow, ``failed`` otherwise."""
@@ -97,20 +139,16 @@ def await_permission(
         future.cancel()
         logger.warning("%s timed out after %ss", what, timeout)
         timed_out = True
+    except PermissionTurnEnded:
+        raise
     except Exception as exc:
         future.cancel()
         logger.warning("%s failed: %s", what, exc)
     if send_update is not None:
         import acp as _acp
 
-        # Duck-typed like the callers' own allow checks (``outcome == "selected"`` is the wire
-        # discriminator), so the bubble's terminal status always matches the decision taken.
-        outcome = getattr(response, "outcome", None)
-        allowed = getattr(outcome, "outcome", None) == "selected" and any(
-            option.option_id == getattr(outcome, "option_id", None) and option.kind.startswith("allow")
-            for option in options
-        )
-        send_update(_acp.update_tool_call(tool_call.tool_call_id, status="completed" if allowed else "failed"))
+        status = "completed" if _is_allowed(response, options) else "failed"
+        send_update(_acp.update_tool_call(tool_call.tool_call_id, status=status))
     return response, timed_out
 
 
@@ -131,17 +169,25 @@ def make_approval_callback(request_permission_fn: Callable, loop: asyncio.Abstra
     """Return a Hermes approval callback (``command, description, **kw`` as used by
     ``tools.approval.prompt_dangerous_approval()``) that bridges to the ACP
     connection's ``request_permission`` coroutine on ``loop``; auto-denies after ``timeout`` s
-    (``None`` → ``approvals.timeout``, read per request)."""
+    (``None`` → ``approvals.timeout``, read per request).
+
+    An async delegation worker inherits this callback (``propagate_context_to_thread``) and can
+    run a schema-retry child turn after the parent turn ended; with a turn-scoped
+    ``request_permission_fn`` (:func:`make_turn_scoped_request_permission`) that request denies."""
 
     def _callback(command: str, description: str, *, allow_permanent: bool = True,
                   allow_session: bool = True, smart_denied: bool = False, **_: object) -> str:
         options = _build_permission_options(allow_permanent=allow_permanent, allow_session=allow_session,
                                             smart_denied=smart_denied)
-        response, timed_out = await_permission(
-            request_permission_fn, loop, session_id, tool_call=_build_permission_tool_call(command, description),
-            options=options, timeout=resolve_permission_timeout(timeout), what="Permission request",
-            send_update=send_update,
-        )
+        try:
+            response, timed_out = await_permission(
+                request_permission_fn, loop, session_id, tool_call=_build_permission_tool_call(command, description),
+                options=options, timeout=resolve_permission_timeout(timeout), what="Permission request",
+                send_update=send_update,
+            )
+        except PermissionTurnEnded:
+            logger.warning("Permission request refused: its ACP turn has ended: %s", command)
+            return "deny"
         if timed_out:
             # Distinct from an explicit deny: tools.approval reports "timed out
             # without user response" instead of a user denial.
