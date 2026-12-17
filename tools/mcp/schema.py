@@ -359,7 +359,7 @@ def apply_acp_mcp_tool_filters(configs: dict[str, dict], config: dict | None = N
     return configs
 
 
-def matches_name_filter(tool_name: str, patterns: set[str]) -> bool:
+def matches_name_filter(tool_name: str, patterns: set[str] | frozenset[str]) -> bool:
     """True if ``tool_name`` matches any entry: exact names literally, entries with
     ``*``/``?``/``[`` as case-sensitive globs (same semantics as ``approvals.deny``). Exact
     membership is checked first so big lists stay O(1)."""

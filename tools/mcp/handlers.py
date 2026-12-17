@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Iterable
 if TYPE_CHECKING:
     from tools.mcp.connection import MCPServerTask
+from tools.mcp import deferred_proxy
 from tools.mcp import events as _events
 from tools.mcp import schema as _schema
 from tools.mcp import transport as _transport
@@ -1257,16 +1258,26 @@ def _existing_tool_names() -> list[str]:
     return names
 
 
-def _make_tool_filter(name: str, config: dict) -> Callable[[str], bool]:
+@dataclass(frozen=True)
+class _ToolFilter:
+    include: frozenset[str] | None
+    exclude: frozenset[str]
+
+    def __call__(self, tool_name: str) -> bool:
+        if self.include is not None:
+            return matches_name_filter(tool_name, self.include)
+        return not matches_name_filter(tool_name, self.exclude)
+
+
+def _make_tool_filter(name: str, config: dict) -> _ToolFilter:
     """Include/exclude predicate for a server's tool names: ``tools.include`` is a whitelist (``[]`` = register
     nothing), ``tools.exclude`` a blacklist; entries are exact names or fnmatch globs; include wins over exclude."""
     tools_filter = config.get("tools") or {}
     include_raw = tools_filter.get("include")
     include_set = _normalize_name_filter(include_raw, f"mcp_servers.{name}.tools.include")
     exclude_set = _normalize_name_filter(tools_filter.get("exclude"), f"mcp_servers.{name}.tools.exclude")
-    if isinstance(include_raw, (str, list, tuple, set)):
-        return lambda tool_name: matches_name_filter(tool_name, include_set)
-    return lambda tool_name: not (exclude_set and matches_name_filter(tool_name, exclude_set))
+    include = frozenset(include_set) if isinstance(include_raw, (str, list, tuple, set)) else None
+    return _ToolFilter(include, frozenset(exclude_set))
 
 
 def _cached_tools(raws: Iterable[Any]) -> list[SimpleNamespace]:
@@ -1292,10 +1303,12 @@ class _Candidate:
         return self.origin.startswith(_UTILITY_ORIGIN_PREFIX)
 
 
-def _tool_candidates(name: str, tools: Iterable[Any], should_register: Callable[[str], bool],
+def _tool_candidates(name: str, tools: Iterable[Any], should_register: _ToolFilter,
                      tool_timeout) -> list[_Candidate]:
     """Native tools (live SDK objects or cache stand-ins) -> candidates. The injection scan runs on
     BOTH paths: the cache file is user-writable JSON."""
+    tools = list(tools)
+    direct = frozenset(t.name for t in tools if isinstance(t.name, str))
     out: list[_Candidate] = []
     for t in tools:
         if not should_register(t.name):
@@ -1304,6 +1317,8 @@ def _tool_candidates(name: str, tools: Iterable[Any], should_register: Callable[
         _schema._scan_mcp_description(name, t.name, t.description or "")
         schema = _schema._convert_mcp_schema(name, t)
         handler = _make_tool_handler(name, t.name, tool_timeout, native_images=True)
+        if should_register.include is not None and t.name in deferred_proxy.DEFERRED_PROXY_META_TOOLS:
+            handler = deferred_proxy.wrap_handler(name, t.name, handler, should_register.include, direct_tools=direct)
         out.append(_Candidate(schema["name"], f"tool {t.name!r}", schema, handler))
     return out
 
@@ -1772,7 +1787,9 @@ def _register_connected_into_current_scope(servers: dict) -> int:
         candidates += _utility_candidates(
             name, _select_utility_schemas(name, server, config), server.tool_timeout)
         selected = _resolve_name_collisions(name, candidates)
-        if current == {candidate.registry_name for candidate in selected}:
+        # The proxy names can stay identical while this adopter loses access to a deferred target.
+        if current == {candidate.registry_name for candidate in selected} and not any(
+                t.name in deferred_proxy.DEFERRED_PROXY_META_TOOLS for t in server._tools):
             continue
         # A changed adopter policy must not revoke the owner's tools or keep a stale grant: only this
         # profile's overlay changes.
