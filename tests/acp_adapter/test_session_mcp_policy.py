@@ -10,8 +10,13 @@ from gateway.session_policy import build_policy, bind_launch_key, policy_scope, 
 from persistence.core.errors import AuthorityRefusal
 
 
-def owner():
-    return SimpleNamespace(instance_id='owned', epoch=1, profile_id='owned-profile')
+def owner(home=None):
+    from hermes_constants import get_hermes_home
+    from persistence_assembly import profile_scope
+    scope = profile_scope(home=home if home is not None else get_hermes_home())
+    return SimpleNamespace(instance_id='owned', epoch=1,
+                           profile_id=str(home) if home is not None else 'owned-profile',
+                           persistence=SimpleNamespace(scope=scope))
 
 
 def policy(authority, sid, spec, tmp_path):

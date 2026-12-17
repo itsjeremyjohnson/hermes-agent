@@ -13,12 +13,14 @@ Inside an execution it never changes.
 """
 import asyncio
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import replace
 import hashlib
 import hmac
 import json
 import logging
 import threading
+import time
 import uuid
 
 from gateway.session_persistence import authority_persistence
@@ -29,6 +31,20 @@ logger = logging.getLogger(__name__)
 PRIVATE_KEY = ('editor_mcp',)
 _HELD_LOCK = threading.Lock()
 _RELIST_TIMEOUT = 5  # seconds an admission start waits on a held server's tools/list
+# Seconds one start of an editor server may take. A healthy T3 server starts in under 1 s, but on a
+# loaded host its stdio child took longer than the 5 s this used to be, and the session lost its tools.
+_CONNECT_TIMEOUT = 20
+# Every start of an editor server, both tries and all discovery waves, begins and times out inside
+# this budget: a slow start gets one long try, a quick crash a second one. A start that timed out
+# adds its stop (at most 10 s) to its wave, so with discovery's default of 4 servers at a time one
+# server takes at most 35 s and the 16 an editor may send at most 65 s. session.create stays inside
+# the adapter's wait for it (acp_adapter/gateway_server.py).
+_CONNECT_BUDGET = 25
+_MIN_RETRY = 5  # seconds a retry needs at least; less would fail under the same load
+# Names of the editor servers the executing turn's session runs without, for its turn note.
+_MISSING = ContextVar('editor_mcp_missing', default=())
+# The frozen manifest whose missing servers ``_refreeze`` is retrying: that re-freeze only adds.
+_RETRY = ContextVar('editor_mcp_retry', default=None)
 
 
 def _json(value):
@@ -126,7 +142,9 @@ def _frozen_toolset(data, toolset):
     return toolset.startswith(f"mcp-editor_{hashlib.sha256(data['scope'].encode()).hexdigest()[:20]}_")
 
 
-def _configs(servers, names, cwd):
+def _configs(servers, names, cwd, profile_config, connect_timeout=_CONNECT_TIMEOUT):
+    from tools.mcp_tool_schema import profile_acp_mcp_tool_filters
+    filters = profile_acp_mcp_tool_filters(profile_config)
     configs = {}
     for i, name in names.items():
         spec = servers[i]
@@ -138,7 +156,10 @@ def _configs(servers, names, cwd):
             if spec['type'] == 'sse':
                 config['transport'] = 'sse'
         # One bounded eager discovery; no lazy or late schema refresh.
-        config.update(connect_timeout=5, tool_timeout=30, lazy=False)
+        config.update(connect_timeout=connect_timeout, tool_timeout=30, lazy=False)
+        tools_block = filters.get(spec.get('name'))
+        if tools_block is not None:
+            config['tools'] = tools_block
         configs[name] = config
     return configs
 
@@ -174,6 +195,43 @@ def _connected(scope, names):
             if _server_key(name, scope) in _servers and _servers[_server_key(name, scope)].session]
 
 
+def _connect(authority, scope, servers, names, cwd):
+    """Start the servers of *names* that are not connected; return the connected indexes. A server
+    whose start failed is started afresh once more while ``_CONNECT_BUDGET`` leaves ``_MIN_RETRY``
+    seconds, so one that crashed early gets a second try and one that ran out its whole connect
+    timeout does not (the next admission start retries that one, ``_refreeze``). Runs inside the
+    session's tool scope under its ``held.lock``."""
+    import tools.mcp_tool as core
+    from gateway.session_policy import profile_config
+    from tools.mcp_tool_discovery import _discovery_connect_concurrency, register_mcp_servers
+    from tools.mcp_tool_lifecycle import _clear_connect_cooldowns, shutdown_mcp_servers
+    from tools.mcp_tool_scope import _server_key
+    deadline = time.monotonic() + _CONNECT_BUDGET
+    connected = _connected(scope, names)
+    for attempt in range(2):
+        failed = [names[i] for i in names if i not in connected]
+        if not failed or (attempt and deadline - time.monotonic() < _MIN_RETRY):
+            break
+        if attempt:
+            # A failed start leaves the server parked (its own initial retries spent) or in a retry
+            # cooldown; either would make discovery skip it. Stop it and clear both: a fresh start.
+            shutdown_mcp_servers(scope=scope, names=set(failed))
+            with core._lock:
+                _clear_connect_cooldowns([_server_key(name, scope) for name in failed])
+            if deadline - time.monotonic() < _MIN_RETRY:
+                break
+            logger.info('Editor MCP server(s) %s failed to start; starting again once', ', '.join(failed))
+        # Discovery starts at most ``cap`` servers at once, so N servers start in waves. Each wave's
+        # starts get an equal share of what is left of the budget; a server that timed out adds its
+        # stop (at most 10 s) to its wave.
+        cap = _discovery_connect_concurrency() or len(failed)
+        waves = -(-len(failed) // cap)
+        timeout = max(min(_CONNECT_TIMEOUT, (deadline - time.monotonic()) / waves), 1)
+        register_mcp_servers(_configs(servers, names, cwd, profile_config(authority), timeout))
+        connected = _connected(scope, names)
+    return connected
+
+
 def _disconnect(held, scope):
     from tools.mcp_tool_lifecycle import shutdown_mcp_servers
     shutdown_mcp_servers(scope=scope)
@@ -186,7 +244,6 @@ def _borrowed(authority, scope, servers, names, cwd, *, partial=False):
     selection being frozen) may leave a server out; an execution needs every server its manifest
     was frozen with. A held connection is reused; the last borrower closes it unless a viewer remains."""
     from tools.registry import registry, session_tool_scope
-    from tools.mcp_tool_discovery import register_mcp_servers
     held = _held(authority, scope)
     # The cwd too: stdio servers run in it, so a committed workspace move respawns them there.
     wanted = fingerprint([servers, cwd])
@@ -198,10 +255,7 @@ def _borrowed(authority, scope, servers, names, cwd, *, partial=False):
                 if held.users:
                     raise AuthorityRefusal('session_busy')
                 _disconnect(held, scope)
-            connected = _connected(scope, names)
-            if len(connected) != len(names):
-                register_mcp_servers(_configs(servers, names, cwd))
-                connected = _connected(scope, names)
+            connected = _connect(authority, scope, servers, names, cwd)
             held.fingerprint = wanted
             held.users += 1
         try:
@@ -234,7 +288,8 @@ def release_editor_mcp(authority, session_ids):
 def rebind_editor_mcp(authority, sid, policy, servers):
     """``(policy, manifest changed)``: *policy* with its editor selection freshly discovered from
     *servers* under *sid*'s own scope (blocking). A broken server is left out of the frozen selection
-    (main skipped it too), so no later execution respawns it."""
+    (main skipped it too), so no execution respawns it. Its name is kept under ``missing``: each turn
+    tells the agent, and the next admission start retries it once (``_refreeze``)."""
     old = json.loads(policy.editor_mcp_json or 'null')
     toolsets = {name for name in policy.toolsets if not _frozen_toolset(old, name)}
     data = None
@@ -244,16 +299,21 @@ def rebind_editor_mcp(authority, sid, policy, servers):
         with held.lock:
             if held.users:
                 raise AuthorityRefusal('session_busy')
-            # Fresh discovery: a held connection keeps the schemas it was first frozen with.
-            _disconnect(held, scope)
+            if _RETRY.get() is None:
+                # Fresh discovery: a held connection keeps the schemas it was first frozen with. A
+                # missing server's retry keeps the session's working servers connected as they are.
+                _disconnect(held, scope)
         names = _server_names(scope, servers)
         with _borrowed(authority, scope, servers, names, policy.cwd, partial=True) as (schemas, connected):
-            for i in sorted(set(names) - set(connected)):
+            missing = sorted(set(names) - set(connected))
+            for i in missing:
                 logger.warning("Editor MCP server %r failed discovery; session %s continues without it",
                                servers[i].get('name'), sid)
         names = {i: names[i] for i in connected}
         data = {'scope': scope, 'fingerprint': fingerprint(servers), 'schemas': schemas,
                 'names': {str(i): name for i, name in names.items()}}
+        if missing:
+            data['missing'] = [servers[i]['name'] for i in missing]
         toolsets |= {f'mcp-{name}' for name in names.values()}
     rebound = replace(policy, editor_mcp_json=_json(data) if data else None, toolsets=tuple(sorted(toolsets)))
     changed = ((old or {}).get('schemas', {}) != (data or {}).get('schemas', {})
@@ -342,6 +402,10 @@ async def prepare_editor_mcp(authority, live, payload, prepared, *, servers):
         raise AuthorityRefusal('invalid_params')
     policy, changed = await asyncio.to_thread(rebind_editor_mcp, authority, receipt['session_id'], old, servers)
     names = json.loads(policy.editor_mcp_json or '{}').get('names', {})
+    retry = _RETRY.get()
+    if retry is not None and not set(retry['names']) < set(names):
+        # A missing server's retry that added none, or lost a server the session had, changes nothing.
+        return {'status': 'noop'}
     return _rebind(authority, prepared, old, policy, tools_changed=changed,
                    mcp_servers=[servers[int(i)]['name'] for i in sorted(names, key=int)])
 
@@ -420,6 +484,17 @@ async def _refreeze(authority, ref):
     servers = authority._local_editor_mcp.get(data['scope'])
     if servers is None:
         return  # the execution reports launch_credentials_unavailable
+    if data.get('missing') and _first_retry(authority, data['scope']):
+        # A server that failed its start gets one more start-up discovery here, at a turn boundary,
+        # instead of staying out for the session's life. Still failing, it stays out.
+        logger.info('Editor MCP server(s) %s missing from session %s; retrying discovery once',
+                    ', '.join(data['missing']), ref.session_id)
+        token = _RETRY.set(data)
+        try:
+            await _commit_refreeze(authority, ref, servers)
+        finally:
+            _RETRY.reset(token)
+        return
 
     def probe():
         names = _frozen_names(data, servers)
@@ -432,6 +507,28 @@ async def _refreeze(authority, ref):
     if not complete or (schemas == data['schemas'] and not drifted):
         return
     await _commit_refreeze(authority, ref, servers)
+
+
+def _first_retry(authority, scope):
+    """True the first time *scope*'s missing servers are retried in this owner's lifetime."""
+    with _HELD_LOCK:
+        tried = getattr(authority, '_editor_mcp_retried', None)
+        if tried is None:
+            tried = authority._editor_mcp_retried = set()
+        if scope in tried:
+            return False
+        tried.add(scope)
+        return True
+
+
+def missing_editor_note():
+    """The executing turn's note naming the editor MCP servers its session runs without, or ''."""
+    missing = _MISSING.get()
+    if not missing:
+        return ''
+    return (f"Editor MCP server(s) {', '.join(missing)} did not start for this session, so their tools "
+            "are not available this turn. Do not try to call them. If the task needs them, tell the user "
+            "that they are unavailable; a new session may restore them.")
 
 
 async def _commit_refreeze(authority, ref, servers):
@@ -507,4 +604,8 @@ def editor_mcp_scope(authority, policy):
         if schemas != data['schemas']:
             # Drift is re-frozen by the drain before a claim; inside an execution the manifest never changes.
             raise AuthorityRefusal('acp_mcp_schema_changed')
-        yield
+        token = _MISSING.set(tuple(data.get('missing', ())))
+        try:
+            yield
+        finally:
+            _MISSING.reset(token)

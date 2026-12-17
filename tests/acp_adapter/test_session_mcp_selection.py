@@ -1,7 +1,10 @@
 """Which editor MCP servers a session freezes, and under which names (#134889 ACP-8, ACP-9)."""
+from contextlib import nullcontext
 import json
 import sys
 import time
+
+import pytest
 
 from gateway.session_policy import build_policy, bind_launch_key, policy_scope
 from tests.acp_adapter.test_session_mcp_policy import owner
@@ -17,6 +20,31 @@ def _policy(authority, sid, specs, tmp_path):
 def _editor_tools():
     from tools.registry import registry
     return [n for n in registry.get_all_tool_names() if n.startswith('mcp__')]
+
+
+@pytest.mark.parametrize('bind_profile', [True, False], ids=['owner-scope', 'launch-scope'])
+def test_editor_mcp_filter_follows_the_session_profile(server_spec, tmp_path, monkeypatch, bind_profile):
+    from gateway.run import _profile_runtime_scope
+
+    launch = tmp_path / 'launch'
+    secondary = launch / 'profiles' / 'reader'
+    secondary.mkdir(parents=True)
+    monkeypatch.setenv('HERMES_HOME', str(launch))
+    for home, include in ((launch, ['echo']), (secondary, [])):
+        (home / 'config.yaml').write_text(json.dumps({
+            'acp': {'mcp_tools': {server_spec['name']: {'include': include}}},
+        }))
+
+    default = owner(launch)
+    p = _policy(default, 'default', [server_spec], tmp_path)
+    with policy_scope(p, authority=default):
+        assert [name.rsplit('__', 1)[1] for name in _editor_tools()] == ['echo']
+
+    reader = owner(secondary)
+    with _profile_runtime_scope(secondary) if bind_profile else nullcontext():
+        p = _policy(reader, 'reader', [server_spec], tmp_path)
+        with policy_scope(p, authority=reader):
+            assert _editor_tools() == []
 
 
 def test_a_broken_editor_server_is_left_out_of_the_session(server_spec, tmp_path):
