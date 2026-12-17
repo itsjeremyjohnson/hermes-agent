@@ -1975,6 +1975,13 @@ def _iter_dangerous_descriptions(command: str, only: frozenset[str] | None = Non
         yield _GATEWAY_LIFECYCLE_SPLICE_DESCRIPTION
     if _HIDDEN_VARIATION_SELECTOR_RE.search(command):
         yield _INVISIBLE_UNICODE_DESCRIPTION
+    # Escapes can also disappear in pairs, leaving balanced quotes that hide a whole
+    # executable segment. Keep the existing findings first and scan each form at most once.
+    if quoted is None and normalized != command:
+        source = _collapse_ifs(_fold_command_keeping_quotes(command))
+        if source != normalized:
+            for description, _ in _execution_flag_findings(source):
+                yield description
 
 
 def detect_dangerous_command(command: str) -> tuple:
