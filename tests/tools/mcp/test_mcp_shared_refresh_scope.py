@@ -76,10 +76,7 @@ def homes(tmp_path, monkeypatch):
     # An explicit shared HERMES_HOME in the server env gives both profiles the same resolved identity, so B
     # really adopts A's connection.
     monkeypatch.setenv("HERMES_HOME", str(pair["a"]))
-    # The 2026-07-28 wire that ``protocol: auto`` negotiates has no standing server-to-client channel: a
-    # ``tools/list_changed`` arrives only on a ``subscriptions/listen`` stream. The handshake protocol keeps
-    # the standing back-channel this notification uses.
-    yield pair, {"command": sys.executable, "args": [str(script), *ALL], "protocol": "legacy",
+    yield pair, {"command": sys.executable, "args": [str(script), *ALL],
                  "env": {"HERMES_HOME": str(tmp_path)}}
     shutdown_mcp_servers()
 

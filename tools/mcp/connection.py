@@ -1114,8 +1114,21 @@ class MCPServerTask:
             return await call("initialize")
         if mode not in ("auto", "stateless", "modern", "2026-07-28"):
             logger.warning("MCP server '%s': unknown protocol=%r — treating as 'auto'", self.name, mode)
+            mode = "auto"
         if not hasattr(session, "discover"):
             return await call("initialize")
+        if mode == "auto" and not self._is_http():
+            # The handshake keeps the stdio notification channel. Discovery alone
+            # loses tools/list_changed on servers without subscriptions/listen.
+            try:
+                return await call("initialize")
+            except Exception as exc:
+                error = _unwrap_exception_group(exc)
+                if _handshake_answered_with_unsupported_version(error):
+                    return await asyncio.wait_for(self._complete_handshake_at_offered_version(session), timeout=connect_timeout)
+                if not _is_method_not_found_error(error) and getattr(error, "code", None) != -32022:
+                    raise
+                return await call("discover")
         try:
             return await call("discover")
         except Exception as exc:
