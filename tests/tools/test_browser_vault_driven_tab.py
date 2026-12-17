@@ -129,6 +129,11 @@ def test_harness_current_target_reads_the_daemons_attached_tab():
         thread.join(5)
         assert requests == [{"meta": "current_tab"}]
         assert harness_current_target({**env, "BU_NAME": "no-daemon"}) is None
+        thread = threading.Thread(target=answer, daemon=True)
+        thread.start()
+        assert harness_current_target({**env, "BH_OWNER": "hermes"}) == "T-own"
+        thread.join(5)
+        assert requests[-1] == {"meta": "current_tab", "owner": "hermes"}
     finally:
         server.close()
         shutil.rmtree(runtime, ignore_errors=True)

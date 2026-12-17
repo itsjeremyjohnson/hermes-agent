@@ -46,8 +46,6 @@ _FAKE_TRANSPORT = textwrap.dedent("""\
                 raise RuntimeError("Target.activateTarget wasn't found")
             state["hidden"] = False
             return {}
-        if method == "Target.createTarget":
-            return {"targetId": "T2"}
         if method == "Target.attachToTarget":
             return {"sessionId": "S2"}
         if method == "Page.captureScreenshot":
@@ -57,7 +55,13 @@ _FAKE_TRANSPORT = textwrap.dedent("""\
         raise AssertionError(method)
 
     h.cdp = cdp
-    h._send = lambda req: {}
+    def send(req):
+        # browser-harness 0.1.14+: new_tab() asks the daemon, which creates and attaches the target
+        if req.get("meta") == "new_tab":
+            return {"target_id": "T2"}
+        return {}
+
+    h._send = send
     h.current_tab = lambda: {"targetId": "T1", "target_id": "T1", "url": "about:blank", "title": ""}
     import browser_harness.admin as admin, browser_harness.telemetry as telemetry
     admin.ensure_daemon = admin.print_update_banner = lambda *a, **k: None

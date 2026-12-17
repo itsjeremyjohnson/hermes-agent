@@ -93,7 +93,7 @@ def _consent_revoked() -> tuple[None, None]:
 def _launch(browser_name: str) -> tuple[Optional[str], Optional[str]]:
     from hermes_cli.browser_connect import chromium_executable, real_profile_copy_dir, snapshot_real_profile
     from tools.browser_launcher import launch_chromium
-    from tools.browser_session import ensure_screen_for_headed_chromium
+    from tools.browser_session import build_browser_env, ensure_screen_for_headed_chromium
     real_binary = chromium_executable(browser_name)
     if real_binary is None:
         return None, f"{_RP}the real browser binary for '{browser_name}' could not be found. Reinstall it or turn the toggle off."
@@ -112,8 +112,9 @@ def _launch(browser_name: str) -> tuple[Optional[str], Optional[str]]:
     ensure_screen_for_headed_chromium()
     launched, err = launch_chromium(real_profile_key(), executable=real_binary,
                                     user_data_dir=real_profile_copy_dir(browser_name), ephemeral=False,
-                                    extra_args=_REAL_PROFILE_EXTRA_FLAGS, timeout=30.0, sandbox_bypass=False,
-                                    prepare=overlay)
+                                    extra_args=_REAL_PROFILE_EXTRA_FLAGS,
+                                    env=build_browser_env(preserve_dbus=True),
+                                    timeout=30.0, sandbox_bypass=False, prepare=overlay)
     if launched is None:
         return None, snapshot_failure[0] if snapshot_failure else f"{_RP}the real-profile browser failed to start: {err}"
     logger.info("real-profile browser ready for %s at %s (%s)", browser_name, launched.http_url, launched.user_data_dir)

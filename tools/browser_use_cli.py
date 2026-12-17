@@ -27,7 +27,7 @@ from hermes_cli.process_identity import (
     own_process_groups, register_child, release_process_group_once_empty, spawn_env, spawned_by_this_process)
 from hermes_constants import get_hermes_home, hermes_home_key
 from tools.browser_harness_dirs import (
-    daemon_env, daemon_identity, harness_current_target, harness_pid_file, namespace_harness_dirs)
+    HARNESS_OWNER, daemon_env, daemon_identity, harness_current_target, harness_pid_file, namespace_harness_dirs)
 from tools.browser_lightpanda import merge_sane_path
 from utils import is_truthy_value
 
@@ -197,6 +197,13 @@ def _base_subprocess_env() -> dict:
     # Profile workers can inherit a version-manager-only PATH; the CLI's shell helpers need /usr/bin.
     env["PATH"] = merge_sane_path(env.get("PATH", ""))
     env.setdefault("ANONYMIZED_TELEMETRY", "false")
+    # browser-harness 0.1.14+ report_issue() sends free-text feedback to Browser Use's PostHog even
+    # with usage telemetry off; only BROWSER_USE_OFFLINE=1 stops it (browser_harness/report.py).
+    env["BROWSER_USE_OFFLINE"] = "1"
+    # 0.1.14+ run.py renames a named local daemon to BU_NAME=default at import, after the launcher
+    # imported helpers under the session name; Hermes keeps one daemon per BU_NAME.
+    env["BH_NAMED_LOCAL_DAEMON"] = "1"
+    env["BH_OWNER"] = HARNESS_OWNER
     # The harness reuses any live daemon of a BU_NAME in its runtime dir, and that dir is per OS user:
     # every profile (served, CLI, cron) gets its own, or one drives another's attached browser (#149829).
     namespace_harness_dirs(env, hermes_home_key())

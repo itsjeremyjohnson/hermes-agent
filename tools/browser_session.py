@@ -65,16 +65,27 @@ _STALE_ENDPOINT_RETRIES = 2
 
 # ── Env ──────────────────────────────────────────────────────────────────────────────────────────────
 
-def build_browser_env() -> dict:
+def build_browser_env(*, preserve_dbus: bool = False) -> dict:
     """Env for every browser child (Chromium, ``lightpanda serve``, the harness CLI base): the served
-    profile's child env WITHOUT credentials, the Bot Desktop DISPLAY when its screen is up, a loopback
-    NO_PROXY (a macOS system proxy would capture the local CDP dial, #110565), and a short TMPDIR
-    (Chrome's SingletonSocket overflows the AF_UNIX path cap under a deep scratch dir)."""
+    profile's child env WITHOUT credentials, without the host D-Bus session bus (unless
+    ``preserve_dbus=True`` for real-profile OS keyring access), the Bot Desktop DISPLAY when its screen
+    is up, a loopback NO_PROXY (a macOS system proxy would capture the local CDP dial, #110565), and a
+    short TMPDIR (Chrome's SingletonSocket overflows the AF_UNIX path cap under a deep scratch dir)."""
     from agent.proxy_bypass import add_loopback_no_proxy
     from hermes_constants import socket_safe_tmpdir
     from tools.bot_desktop.runtime import desktop_env
     from tools.environments.local import served_profile_child_env
-    env = add_loopback_no_proxy(desktop_env(served_profile_child_env(inherit_credentials=False)))
+    env = served_profile_child_env(inherit_credentials=False)
+    # On Linux desktop sessions, Chromium calls systemd's StartTransientUnit over D-Bus to move ONLY
+    # its main browser process into a separate app-org.chromium.Chromium-<pid>.scope while its
+    # already-forked zygote/GPU/renderer children stay in the caller's cgroup (e.g. a transient ACP
+    # or worker scope). When that scope stops, systemd kills the helpers while the browser process
+    # is still alive, causing Chromium to abort ("GPU process isn't usable. Goodbye."). Strip the
+    # host session bus BEFORE desktop_env() so an active Bot Desktop still injects its own isolated
+    # bus; real-profile Chrome opts in via preserve_dbus=True for OS keyring cookie decryption.
+    if not preserve_dbus:
+        env.pop("DBUS_SESSION_BUS_ADDRESS", None)
+    env = add_loopback_no_proxy(desktop_env(env))
     env["TMPDIR"] = socket_safe_tmpdir()
     return env
 

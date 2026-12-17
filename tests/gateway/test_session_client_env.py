@@ -338,6 +338,39 @@ async def test_configured_toolchain_names_a_local_client_omitted_never_leak_from
 
 
 @pytest.mark.asyncio
+async def test_session_wake_marker_binds_to_the_wake_session_not_the_daemon(tmp_path, monkeypatch):
+    """A marker belongs to its own session, whether or not the daemon inherited it."""
+    import sys
+    from agent.session_client_env import collect_client_env
+    from gateway.session_policy import policy_scope
+    from tools.code_execution_env import _build_child_env
+    from tools.environments.local import _make_run_env
+    from tools.process_registry import ProcessRegistry
+    home = _home(tmp_path)
+    owner, connection = await _owner(home, monkeypatch)
+    shell = {'PATH': '/client/bin:/usr/bin'}
+
+    def seen(policy):
+        with policy_scope(policy, authority=owner):
+            return [env.get('SESSION_WAKE_RUN') for env in (_make_run_env({}), ProcessRegistry._spawn_env({}),
+                    _build_child_env(rpc_endpoint='s', rpc_token='t', tmpdir=str(tmp_path),
+                                     child_python=sys.executable))]
+    try:
+        _, wake = _create(owner, connection.actor, home, 'wake',
+                          client_env=collect_client_env({**shell, 'SESSION_WAKE_RUN': '1'}))
+        _, ordinary = _create(owner, connection.actor, home, 'ordinary', client_env=collect_client_env(shell))
+        monkeypatch.delenv('SESSION_WAKE_RUN', raising=False)  # cold: the daemon was not started by a wake
+        cold = {'wake': seen(wake), 'ordinary': seen(ordinary)}
+        monkeypatch.setenv('SESSION_WAKE_RUN', '1')  # warm: a daemon a wake run started before the fix
+        warm = {'wake': seen(wake), 'ordinary': seen(ordinary)}
+        assert {'cold': cold, 'warm': warm} == {'cold': {'wake': ['1'] * 3, 'ordinary': [None] * 3},
+                                                'warm': {'wake': ['1'] * 3, 'ordinary': [None] * 3}}
+    finally:
+        await connection.close()
+        close_stores_under(owner.persistence.scope.profile_dir)
+
+
+@pytest.mark.asyncio
 async def test_host_values_apply_only_over_a_gateway_proven_local_attach(tmp_path, monkeypatch):
     """Toolchain and path-valued values are the client's only when the gateway itself proves the attach is
     on its host: the connection redeemed a ticket minted over the gateway's private control socket

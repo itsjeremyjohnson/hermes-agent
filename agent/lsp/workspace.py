@@ -55,8 +55,21 @@ def _walk_up(start: Path) -> Iterator[Path]:
         cur = parent
 
 
+def _is_git_marker(dotgit: Path) -> bool:
+    """Require a repository HEAD, following a linked worktree or submodule gitfile."""
+    if not dotgit.is_file():
+        return (dotgit / "HEAD").is_file()
+    try:
+        with dotgit.open(encoding="utf-8") as gitfile:
+            contents = gitfile.readline(8192)
+        prefix, _, target = contents.strip().partition(": ")
+        return prefix == "gitdir" and bool(target) and (dotgit.parent / target / "HEAD").is_file()
+    except (OSError, UnicodeError, ValueError):
+        return False
+
+
 def find_git_worktree(start: str) -> Optional[str]:
-    """Return the nearest ancestor dir containing ``.git`` (file or dir — worktrees count), else ``None``."""
+    """Return the nearest ancestor dir with a valid ``.git`` (file or dir — worktrees count), else ``None``."""
     start_path = _start_dir(start)
     if start_path is None:
         return None
@@ -66,7 +79,7 @@ def find_git_worktree(start: str) -> Optional[str]:
     resolved = None
     for cur in _walk_up(start_path):
         try:
-            if (cur / ".git").exists():
+            if _is_git_marker(cur / ".git"):
                 resolved = str(cur)
                 break
         except OSError:

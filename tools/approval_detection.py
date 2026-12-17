@@ -873,6 +873,59 @@ DANGEROUS_PATTERNS_COMPILED = [
     (_CUSTOM_MATCHERS[d]() if d in _CUSTOM_MATCHERS else re.compile(p, _RE_FLAGS), d)
     for p, d in DANGEROUS_PATTERNS
 ]
+# The positionless `\brm\s+...` rules. `\b` also matches between `-` and `r`, so Docker's `--rm`
+# option read as the command `rm` (`docker run --rm --network none img` -> "recursive delete").
+# A match counts unless the shell word it starts in is an option or other word that does not run rm;
+# see _rm_match_is_word_fragment.
+_RM_RULE_DESCRIPTIONS = frozenset({
+    "delete in root path",
+    "recursive delete",
+    "recursive delete (long flag)",
+    "recursive delete (flags after operands)",
+})
+# A word prefix that can only spell an option name: `--` in `--rm`, `--force-` in `--force-rm`.
+_OPTION_WORD_PREFIX_RE = re.compile(r'-[A-Za-z0-9_-]*')
+
+
+@functools.lru_cache(maxsize=16)
+def _unquoted_word_starts(command: str) -> dict[int, int]:
+    """Map each unquoted, top-level character offset of *command* to the start of its shell word.
+    Offsets inside quotes, escapes and substitutions are absent. One scan per detection variant."""
+    starts: dict[int, int] = {}
+    word_start = 0
+    for kind, i, j, quote in _scan_shell(command, subst="u", brace=True):
+        if kind != "char" or quote is not None:
+            continue
+        if command[i].isspace() or command[i] in ";&|<>()":
+            word_start = j
+        else:
+            starts[i] = word_start
+    return starts
+
+
+def _rm_match_is_word_fragment(command: str, pos: int) -> bool:
+    """Whether the ``rm`` an rm rule matched at *pos* ends an unquoted option word such as Docker's
+    ``--rm`` or ``--force-rm``.
+
+    The word comes from the detector's shell scanner, and its raw prefix must consist of option-name
+    characters only. Everything else still counts, as before: ``rm`` starting its word, executable
+    paths (``/bin/rm``), option values (``--entrypoint=rm``), prefixes with quotes or expansions
+    (``${x:-- }rm`` can split to ``- rm``), and any ``rm`` inside quotes or a command substitution,
+    whose text may still run (``ssh host "rm -rf /srv"``, ``$(rm -rf x)``)."""
+    word_start = _unquoted_word_starts(command).get(pos)
+    if word_start is None or word_start == pos:
+        return False
+    return _OPTION_WORD_PREFIX_RE.fullmatch(command[word_start:pos]) is not None
+
+
+def _rm_rule_search(pattern_re, command_lower: str) -> bool:
+    """``pattern_re.search`` for an rm rule, skipping matches that start inside an option word."""
+    pos = 0
+    while (match := pattern_re.search(command_lower, pos)) is not None:
+        if not _rm_match_is_word_fragment(command_lower, match.start()):
+            return True
+        pos = match.start() + 1
+    return False
 # Dynamic-word rules look for glob/brace characters, which are ordinary data inside quotes
 # (`find . -name 'log-del*'`), so they scan the quote-masked variant like the positionless hardline rules.
 _QUOTE_MASKED_DANGEROUS_DESCRIPTIONS = frozenset({
@@ -938,8 +991,26 @@ def _approval_key_aliases(pattern_key: str) -> set[str]:
 def _normalize_command_for_detection(command: str) -> str:
     """Normalize a command before pattern matching so ANSI escapes, null bytes, Unicode fullwidth
     forms, and shell splicing tricks cannot bypass detection."""
+    command = _fold_command_keeping_quotes(command)
+    # Strip backslash-escapes (r\m -> rm) and empty-string literals (r''m -> rm).
+    command = re.sub(r'\\([^\n])', r'\1', command)
+    command = re.sub(r"''|\"\"", '', command)
+    return _collapse_ifs(command)
+
+
+def _collapse_ifs(command: str) -> str:
+    """Collapse $IFS / ${IFS...} (incl. `${IFS:0:1}`) to a space: IFS defaults to whitespace, so `rm${IFS}-rf${IFS}/`
+    runs as `rm -rf /`, and every pattern — incl. the hardline floor — anchors on literal \\s between tokens."""
+    return re.sub(r'\$\{IFS\b[^}]*\}|\$IFS\b', ' ', command)
+
+
+def _fold_command_keeping_quotes(command: str) -> str:
+    """The normalization steps that keep the author's quoting: decode $'...', strip ANSI escapes and
+    null bytes, fold NFKC, join line continuations and fold home prefixes. The escape and empty-literal
+    strips in _normalize_command_for_detection are left out, because they change quote state: they turn
+    the valid POSIX apostrophe form 'it'\\''s' into 'it's, an unterminated quote."""
     from tools.ansi_strip import strip_ansi
-    # Decode $'...' first: the escape strip below would turn $'\x72\x6d' into $'x72x6d', and the
+    # Decode $'...' first: the escape strip in _normalize_command_for_detection would turn $'\x72\x6d' into $'x72x6d', and the
     # home fold must see the decoded absolute path.
     command = expand_ansi_c_quotes(command)
     command = unicodedata.normalize('NFKC', strip_ansi(command).replace('\x00', ''))
@@ -949,16 +1020,10 @@ def _normalize_command_for_detection(command: str) -> str:
     command = re.sub(r'\\\r?\n', '', command)
     # Fold absolute user/Hermes home prefixes to ~/ and ~/.hermes/ so the static patterns catch /home/alice/.bashrc
     # and C:\Users\alice\.bashrc. Resolved at detection time (not import time) so it tracks HOME/HERMES_HOME set
-    # later. MUST run before the backslash strip (which would dissolve C:\Users\alice to C:Usersalice). Hermes home
+    # later. MUST run before that function's backslash strip (which would dissolve C:\Users\alice to C:Usersalice). Hermes home
     # first: on Windows it nests under the user home, and folding the user home first would eat the prefix it needs.
     command = _rewrite_resolved_hermes_home(command)
-    command = _rewrite_resolved_user_home(command)
-    # Strip backslash-escapes (r\m -> rm) and empty-string literals (r''m -> rm).
-    command = re.sub(r'\\([^\n])', r'\1', command)
-    command = re.sub(r"''|\"\"", '', command)
-    # Collapse $IFS / ${IFS...} (incl. `${IFS:0:1}`) to a space: IFS defaults to whitespace, so `rm${IFS}-rf${IFS}/`
-    # runs as `rm -rf /`, and every pattern — incl. the hardline floor — anchors on literal \s between tokens.
-    return re.sub(r'\$\{IFS\b[^}]*\}|\$IFS\b', ' ', command)
+    return _rewrite_resolved_user_home(command)
 
 
 def _lower_preserving_flags(command: str) -> str:
@@ -1879,6 +1944,9 @@ def _iter_dangerous_descriptions(command: str, only: frozenset[str] | None = Non
                 owner_ranges = _upload_flag_owner_ranges(command_lower) if matches else ([], [])
                 if any(_upload_flag_owned_by_curl_or_wget(owner_ranges, match.start()) for match in matches):
                     yield description
+            elif description in _RM_RULE_DESCRIPTIONS:
+                if _rm_rule_search(pattern_re, command_lower):
+                    yield description
             elif pattern_re.search(command_lower):
                 yield description
     if capped and only is None:
@@ -1889,8 +1957,20 @@ def _iter_dangerous_descriptions(command: str, only: frozenset[str] | None = Non
             yield _INVISIBLE_UNICODE_DESCRIPTION
         return
     normalized = _normalize_command_for_detection(command)
+    quoted: list[str] | None = None
     for description, _ in _execution_flag_findings(normalized):
-        yield description
+        if description != _MALFORMED_EXEC_DESCRIPTION:
+            yield description
+            continue
+        # A segment that does not tokenize after normalization may be valid as written: the escape strip
+        # turns 'it'\''s' into 'it's. Judge this verdict on the author's quoting and read
+        # that quoting's execution flags in its place. Shlex reads backslashes and quotes as bash does, so
+        # `p\ython -c` and `p''ython -c` still name python there; $IFS is collapsed here too, because shlex
+        # does not split `python3${IFS}-c` and the normalized scan's collapse would otherwise be lost.
+        if quoted is None:
+            source = _collapse_ifs(_fold_command_keeping_quotes(command))
+            quoted = [found for found, _ in _execution_flag_findings(source)]
+        yield from quoted
     if _is_shell_token_spliced_gateway_lifecycle(command):
         yield _GATEWAY_LIFECYCLE_SPLICE_DESCRIPTION
     if _HIDDEN_VARIATION_SELECTOR_RE.search(command):
