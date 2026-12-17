@@ -1060,9 +1060,10 @@ class GoogleChatAdapter(GoogleChatAccessMixin, BasePlatformAdapter):
         # The fetch spends the bot's credentials and disk on a sender-chosen file: only the gateway's explicit
         # True permits it. The message still dispatches so the runner applies denial/pairing.
         attachments = msg.get("attachment") or []
+        senders = (user_id, user_id_alt) if self._source_parity_access else (user_id,)
         if attachments and not any(
             self._is_sender_authorized(candidate, chat_type, space_name, thread_id=session_thread_id) is True
-            for candidate in dict.fromkeys((user_id, user_id_alt)) if candidate
+            for candidate in dict.fromkeys(senders) if candidate
         ):
             attachments = []
         for att in attachments:

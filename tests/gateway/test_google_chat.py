@@ -1877,3 +1877,18 @@ def test_thread_count_store_skips_a_deleted_or_renamed_profile_home(tmp_path, mo
     assert store.incr("spaces/a", "spaces/a/threads/t") == 0  # never raises
     assert store.incr("spaces/a", "spaces/a/threads/t") == 1
     assert not home.exists()
+
+
+@pytest.mark.asyncio
+async def test_legacy_attachment_fetch_uses_only_the_canonical_sender(adapter):
+    adapter.set_authorization_check(lambda user, *_args, **_kwargs: user == "users/12345")
+    adapter._download_attachment = AsyncMock(return_value=("sample.pdf", "application/pdf"))
+    envelope = _make_chat_envelope(sender_email="reader@example.test", attachments=[{"contentName": "sample.pdf"}])
+    message = envelope["chat"]["messagePayload"]["message"]
+
+    event = await adapter._build_message_event(message, envelope)
+
+    assert event.source.user_id == "reader@example.test"
+    assert event.source.user_id_alt == "users/12345"
+    adapter._download_attachment.assert_not_awaited()
+    assert event.media_urls == []

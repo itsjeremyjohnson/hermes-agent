@@ -268,3 +268,15 @@ def test_chat_own_policy_recheck_enforces_scope_and_dm_allowlist(tmp_path, monke
         _gchat_source(adapter_dis, "spaces/enabled", "users/alice", chat_type="group"),
         allow_adapter_delegation=False,
     ) is False
+
+
+def test_pairing_email_grants_require_the_full_address(tmp_path, monkeypatch):
+    _clear_gchat_authz_env(monkeypatch)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    runner, adapter = _runner_with_gchat(tmp_path, {"dm_policy": "pairing"})
+    source = _gchat_source(adapter, "spaces/dm", "users/reader", chat_type="dm",
+                           user_id_alt="reader7@example.test")
+    monkeypatch.setenv("GATEWAY_ALLOWED_USERS", "reader7")
+    assert not runner._is_user_authorized_for_source(source, allow_adapter_delegation=False)
+    monkeypatch.setenv("GATEWAY_ALLOWED_USERS", "reader7@example.test")
+    assert runner._is_user_authorized_for_source(source, allow_adapter_delegation=False)

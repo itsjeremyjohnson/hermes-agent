@@ -219,9 +219,6 @@ def _principal_matches_allowlist(source, user_id: str, allowed_ids: set) -> bool
     email = _google_chat_email_candidate(source)
     if email:
         check_ids.add(email)
-        local = email.split("@", 1)[0]
-        if local:
-            check_ids.add(local)
     return bool(check_ids & allowed_ids)
 
 
