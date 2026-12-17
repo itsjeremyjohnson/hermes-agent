@@ -6,6 +6,7 @@ import asyncio
 from unittest.mock import AsyncMock
 
 import pytest
+from acp.exceptions import RequestError
 import pytest_asyncio
 from acp.schema import TextContentBlock
 
@@ -159,7 +160,7 @@ async def test_retry_after_a_lost_ack_completes_a_partial_reused_reply(rig):
         return resumed() if method == "session.resume" else terminal("a", "Hello", response_reused=True)
 
     agent = rig(answer)
-    with pytest.raises(GatewayClientError):
+    with pytest.raises(RequestError, match='submit timed out'):
         await ask(agent)
     await until(lambda: agent._snapshots["s"].get("resumed"))
     assert (await asyncio.wait_for(ask(agent), 2)).stop_reason == "end_turn"

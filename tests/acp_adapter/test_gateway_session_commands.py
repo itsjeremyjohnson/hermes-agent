@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import acp
 import pytest
+from acp.exceptions import RequestError
 
 from acp_adapter.gateway_server import GatewayACPAgent
 from hermes_cli.gateway_client import GatewayClientError
@@ -106,7 +107,7 @@ async def test_a_refused_steer_is_reported_and_never_resent_as_a_prompt():
 
     agent = _agent(rpc)
     agent._admissions['s'] = 'mine'
-    with pytest.raises(GatewayRPCError, match='unsupported_control'):
+    with pytest.raises(RequestError, match='unsupported_control'):
         await agent.prompt([acp.text_block('/steer use pytest')], 's')
     assert calls == ['prompt.receipt', 'session.steer']
 

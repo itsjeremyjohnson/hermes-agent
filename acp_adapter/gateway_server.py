@@ -21,6 +21,11 @@ from acp_adapter.session import _translate_acp_cwd, _normalize_cwd_for_compare
 
 logger = logging.getLogger(__name__)
 
+# session.create starts the editor's MCP servers (at most 35 s for one server and 65 s for 16,
+# gateway/session_local_mcp.py _CONNECT_BUDGET), so it may outlast the client's 30 s default.
+# T3 Code waits 90 s for session/new; this stays under that.
+_CREATE_RPC_TIMEOUT = 75
+
 
 def _slash_command(text):
     """Canonical Hermes command name ``text`` invokes, or None for ordinary text.
@@ -122,6 +127,8 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         # Session -> the owner's latest usage dict (``session.usage`` / ``session.stats``).
         self._usage = {}
         self._background = set()
+        self._turn_tasks = {}
+        self._stopping = False
 
     def on_connect(self, conn):
         self._conn = conn
@@ -280,7 +287,7 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         flags = env_launch_flags()
         if flags.get("safe_mode") or flags.get("ignore_user_config"):
             flags.update(_bypass_route())
-        snapshot = await client.rpc("session.create", request_id=uuid.uuid4().hex,
+        snapshot = await client.rpc("session.create", _timeout=_CREATE_RPC_TIMEOUT, request_id=uuid.uuid4().hex,
             source="acp", cwd=_translate_acp_cwd(cwd),
             editor={"mcp_servers": [s.model_dump(by_alias=True) for s in mcp_servers or []],
                     "edit_approval_policy": "ask"}, **flags)
@@ -456,6 +463,40 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
             return
         await self._cancel_admission(session_id, admission_id)
 
+    def stop_for_shutdown(self, finish):
+        """Defer signal exit only for prompts this adapter submitted, never resumed viewers."""
+        if not self._turn_tasks:
+            return False
+        loop = next(iter(self._turn_tasks)).get_loop()
+        if not loop.is_running():
+            return False
+        self._stopping = True
+
+        def start():
+            task = loop.create_task(self._stop_submissions())
+            self._background.add(task)
+            task.add_done_callback(lambda _: finish())
+
+        loop.call_soon_threadsafe(start)
+        return True
+
+    async def _stop_submissions(self):
+        # Stop can precede the submit acknowledgement. The submitting coroutine applies
+        # its pending cancel once it has an admission id; don't kill it before then.
+        self._pending_cancels.update(self._submitting)
+        submitting = {task for task, sid in self._turn_tasks.items() if sid in self._submitting}
+        cancels = {asyncio.create_task(self._cancel_admission(sid, aid))
+                   for sid, aid in self._inflight if aid not in self._terminals}
+        if not cancels and not submitting:
+            return
+        # Leave time for log draining and signal redelivery before a supervisor's hard kill.
+        done, pending = await asyncio.wait(cancels | submitting, timeout=0.7)
+        if pending:
+            logger.warning("Timed out stopping gateway work at adapter shutdown")
+        for task in done & cancels:
+            if not task.cancelled() and task.exception() is not None:
+                logger.warning("Gateway cancellation failed at shutdown: %s", type(task.exception()).__name__)
+
     async def fork_session(self, cwd, session_id, mcp_servers=None, **kwargs):
         from acp.schema import ForkSessionResponse
         session_id = self._aliases.get(session_id, session_id)
@@ -478,19 +519,36 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         return ForkSessionResponse(session_id=child, **await self._session_fields(child, info, child))
 
     async def set_session_model(self, model_id, session_id, **kwargs):
+        from acp.exceptions import RequestError
         from acp.schema import SetSessionModelResponse
+        from acp_adapter.model_catalog import PROFILE_DEFAULT_MODEL_ID, profile_default
         session_id = self._aliases.get(session_id, session_id)
+        if str(model_id or '').strip() == PROFILE_DEFAULT_MODEL_ID:
+            configured = await asyncio.to_thread(profile_default)
+            if configured is None:
+                raise RequestError.invalid_params({'details': 'This profile has no model.default configured'})
+            provider, model = configured
+        else:
+            from hermes_cli.models import parse_model_input
+            # Picker IDs include the provider, as on the in-process ACP switch path.
+            provider, model = await asyncio.to_thread(parse_model_input, model_id, '')
         client = await self._client()
-        from hermes_cli.models import parse_model_input
-        # Picker IDs include the provider, as on the in-process ACP switch path.
-        provider, model = await asyncio.to_thread(parse_model_input, model_id, '')
         payload = {'model': model, **({'provider': provider} if provider else {})}
         self._unacked.pop(session_id, None)  # a control between a lost submit and its repeat retires it
-        result = await self._mutations.apply(client, session_id, 'model', payload,
-                                             confirm=self._model_confirmer(session_id))
-        if result.get('status') == 'cancelled':
-            # Declined: nothing was written; the editor's picker must not show the target as active.
-            raise GatewayClientError('model_switch_cancelled')
+        try:
+            result = await self._mutations.apply(client, session_id, 'model', payload,
+                                                 confirm=self._model_confirmer(session_id))
+            if result.get('status') == 'cancelled':
+                logger.info("Model pick %s declined for session %s; the model is unchanged", model_id, session_id)
+                declined = GatewayClientError('model_switch_cancelled')
+                declined.logged_as_declined_pick = True
+                raise declined
+        except GatewayClientError as exc:
+            reason = str(exc)
+            if reason not in {'model_resolution_failed', 'invalid_params', 'model_switch_cancelled'}:
+                raise
+            # Editors may show only the message. Never echo a client-supplied model id there.
+            raise RequestError(-32602, f"Model switch refused: {reason}", {"details": reason}) from exc
         await self._adopt(session_id, await client.rpc('session.resume', session_id=session_id))
         self._mutations.acknowledge(session_id, 'model', payload)
         if result.get('status') == 'deferred' and self._conn:
@@ -541,11 +599,13 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
     def _model_confirmer(self, session_id):
         """The owner's guarded-model confirmation as an ACP permission request (the mechanism
         approvals use): "Switch anyway" re-sends the mutation once with the owner's token; deny,
-        dismissal or a lost editor keeps the current model. None without an editor connection."""
+        dismissal, an editor that has no ``session/request_permission`` or a lost editor keeps the
+        current model. None without an editor connection."""
         if self._conn is None:
             return None
 
         async def confirm(refusal):
+            from acp.exceptions import RequestError
             from acp.schema import AllowedOutcome, PermissionOption
             from agent.i18n import t
             from hermes_cli.gateway_mutations import confirmation_title
@@ -559,8 +619,16 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
             options = [PermissionOption(option_id="allow_once", kind="allow_once",
                                         name=t("cli.model.choice_switch_anyway")),
                        PermissionOption(option_id="deny", kind="reject_once", name=t("cli.model.choice_cancel"))]
-            response = await self._conn.request_permission(session_id=self._editor_id(session_id),
-                                                           tool_call=tool_call, options=options)
+            try:
+                response = await self._conn.request_permission(session_id=self._editor_id(session_id),
+                                                               tool_call=tool_call, options=options)
+            except RequestError as exc:
+                # An editor with no permission handler (T3's provider probe registers none) answers
+                # -32601 and cannot confirm. That is no confirmation, as a dismissal is: the model
+                # stays and the pick is declined, not an adapter fault.
+                if exc.code != -32601:
+                    raise
+                return False
             return isinstance(response.outcome, AllowedOutcome) and response.outcome.option_id == "allow_once"
         return confirm
 
@@ -654,6 +722,22 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         return ListSessionsResponse(sessions=page, next_cursor=page[-1].session_id if len(rows) > 50 else None)
 
     async def prompt(self, prompt, session_id, **kwargs):
+        if self._stopping:
+            return PromptResponse(stop_reason="cancelled")
+        task = asyncio.current_task()
+        self._turn_tasks[task] = self._aliases.get(session_id, session_id)
+        try:
+            return await self._prompt_turn(prompt, session_id)
+        except acp.RequestError:
+            raise
+        except Exception as exc:
+            from acp_adapter.server import _turn_failure_error
+            # The SDK logs the traceback. Do not chain unsanitized provider text back into it.
+            raise _turn_failure_error(exc) from None
+        finally:
+            self._turn_tasks.pop(task)
+
+    async def _prompt_turn(self, prompt, session_id):
         held_id, session_id = session_id, self._aliases.get(session_id, session_id)
         if session_id not in self._snapshots:
             raise GatewayClientError("not_found")
@@ -732,10 +816,16 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
             # Our own lost turn: the same refusal whether session.info or this completion woke us.
             raise GatewayClientError(self._unknown_recovery(session_id, admission_id))
         if outcome == "failed":
-            raise GatewayClientError("admitted_turn_failed")
+            reason = _text(terminal).strip()
+            raise GatewayClientError(f"admitted_turn_failed: {reason}" if reason else "admitted_turn_failed")
         from acp_adapter.gateway_session_meta import turn_usage
         # The turn's last ``session.usage`` precedes its ``message.complete`` on the stream.
-        return PromptResponse(stop_reason="cancelled" if outcome == "cancelled" else "end_turn",
+        stop_reason = (
+            "cancelled" if outcome == "cancelled"
+            else "max_tokens" if terminal.get("output_cap_hit")
+            else "end_turn"
+        )
+        return PromptResponse(stop_reason=stop_reason,
                               usage=turn_usage(self._usage.get(session_id)))
 
     async def _admission_from_receipt(self, client, held_id, session_id, receipt):
@@ -860,9 +950,16 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
             result = saved.get("result") or {}
             await self._finish_reply(session_id, held_id, admission_id, {
                 "text": result.get("final_response") or "", "outcome": outcome,
-                "response_reused": result.get("response_reused"), "receipt": True})
+                "response_reused": result.get("response_reused"),
+                "progress_line_final": result.get("progress_line_final"),
+                "output_cap_hit": result.get("output_cap_hit"),
+                "receipt": True})
             async with self._changed:
-                self._terminals[admission_id] = {"outcome": outcome}
+                self._terminals[admission_id] = {
+                    "outcome": outcome,
+                    "text": result.get("final_response") or "",
+                    **({"output_cap_hit": result["output_cap_hit"]} if result.get("output_cap_hit") else {}),
+                }
                 self._changed.notify_all()
         finally:
             self._settling.discard(admission_id)

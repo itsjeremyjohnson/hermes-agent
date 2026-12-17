@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import acp
 import pytest
+from acp.exceptions import RequestError
 
 from acp_adapter.gateway_server import GatewayACPAgent
 from gateway.config import GatewayConfig, Platform
@@ -69,7 +70,7 @@ async def test_retry_after_lost_submit_ack_is_one_admission(tmp_path, monkeypatc
     try:
         if not settled_before_retry:
             authority._schedule = lambda ref: None  # the lost turn is still queued at retry time
-        with pytest.raises(GatewayClientError, match='outcome is unknown'):
+        with pytest.raises(RequestError, match='outcome is unknown'):
             await agent.prompt([acp.text_block('same words')], 's')
         authority._schedule = schedule
         if settled_before_retry:
@@ -116,7 +117,7 @@ async def test_repeated_prompt_after_other_work_is_new_work(tmp_path, monkeypatc
     agent._snapshots['s'] = await wire.rpc('session.resume', session_id='s')
     agent._event_task = asyncio.create_task(agent._events())
     try:
-        with pytest.raises(GatewayClientError, match='outcome is unknown'):
+        with pytest.raises(RequestError, match='outcome is unknown'):
             await agent.prompt([acp.text_block('yes')], 's')
         for words in ('other words', 'yes'):
             response = await asyncio.wait_for(agent.prompt([acp.text_block(words)], 's'), 5)

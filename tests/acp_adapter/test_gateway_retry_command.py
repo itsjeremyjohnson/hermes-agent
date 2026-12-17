@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import acp
 import pytest
+from acp.exceptions import RequestError
 
 from acp_adapter.gateway_server import GatewayACPAgent
 from gateway.config import GatewayConfig
@@ -103,7 +104,7 @@ async def test_retry_after_a_lost_snapshot_refresh_replays_the_same_rewind(tmp_p
     async with _editor(tmp_path, monkeypatch, LossyResume) as e:
         for ask, reply in (('first ask', 'first reply'), ('second ask', 'second reply')):
             seed_messages(e.db, e.sid, {'role': 'user', 'content': ask}, {'role': 'assistant', 'content': reply})
-        with pytest.raises(GatewayClientError, match='disconnected'):
+        with pytest.raises(RequestError, match='disconnected'):
             await asyncio.wait_for(e.agent.prompt([acp.text_block('/retry')], e.sid), 5)
         assert _users(e.db, e.sid) == ['first ask']  # the rewind committed before the refresh failed
         response = await asyncio.wait_for(e.agent.prompt([acp.text_block('/retry')], e.sid), 5)

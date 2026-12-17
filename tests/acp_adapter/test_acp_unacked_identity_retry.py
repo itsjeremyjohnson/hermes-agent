@@ -4,6 +4,7 @@ import asyncio
 
 import acp
 import pytest
+from acp.exceptions import RequestError
 
 from hermes_cli.gateway_client import GatewayClientError
 from tests.acp_adapter import test_retained_identity_retirement as base
@@ -20,7 +21,7 @@ async def test_failed_reconnect_keeps_the_unacked_input_id(owner):
     agent = await _acp(owner)
     try:
         owner.wire.lose = ('prompt.submit', lambda params: True, 'after')
-        with pytest.raises(GatewayClientError, match='outcome is unknown'):
+        with pytest.raises(RequestError, match='outcome is unknown'):
             await agent.prompt([acp.text_block('yes')], owner.sid)
         await _settled(owner, 1)
         reconnect = agent._client
@@ -29,7 +30,7 @@ async def test_failed_reconnect_keeps_the_unacked_input_id(owner):
             agent._client = reconnect
             raise GatewayClientError('gateway unreachable')
         agent._client = unreachable
-        with pytest.raises(GatewayClientError, match='unreachable'):
+        with pytest.raises(RequestError, match='unreachable'):
             await agent.prompt([acp.text_block('yes')], owner.sid)
         await asyncio.wait_for(agent.prompt([acp.text_block('yes')], owner.sid), 5)
         assert owner.executed == ['yes']
@@ -43,7 +44,7 @@ async def test_slash_control_retry_after_lost_reply_is_one_mutation(owner):
     agent = await _acp(owner)
     try:
         owner.wire.lose = ('session.mutate', _model, 'after')
-        with pytest.raises(GatewayClientError, match='outcome is unknown'):
+        with pytest.raises(RequestError, match='outcome is unknown'):
             await agent.prompt([acp.text_block('/model model-a')], owner.sid)
         revision = session_row(owner.authority.persistence, owner.sid)['runtime_revision']
         await asyncio.wait_for(agent.prompt([acp.text_block('/model model-a')], owner.sid), 5)

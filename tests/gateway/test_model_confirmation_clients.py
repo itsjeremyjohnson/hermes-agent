@@ -102,7 +102,9 @@ async def test_cli_chat_view_asks_and_applies_a_guarded_model_once_with_the_toke
 
 
 @pytest.mark.asyncio
-async def test_acp_set_session_model_asks_through_request_permission(tmp_path, monkeypatch):
+@pytest.mark.parametrize("unsupported", [False, True])
+async def test_acp_set_session_model_asks_through_request_permission(tmp_path, monkeypatch, unsupported):
+    from acp.exceptions import RequestError
     from acp.schema import AllowedOutcome, DeniedOutcome
     from acp_adapter.gateway_server import GatewayACPAgent
     owner = _Owner(tmp_path, monkeypatch)
@@ -114,6 +116,8 @@ async def test_acp_set_session_model_asks_through_request_permission(tmp_path, m
 
         async def request_permission(self, session_id, tool_call, options):
             asked.append((session_id, [o.option_id for o in options], tool_call))
+            if self.outcome is None:
+                raise RequestError(-32601, 'Method not found')
             return SimpleNamespace(outcome=self.outcome)
 
     agent = GatewayACPAgent()
@@ -121,9 +125,10 @@ async def test_acp_set_session_model_asks_through_request_permission(tmp_path, m
     agent._client = lambda: _ready(owner)
     try:
         before = owner.state()
-        agent._conn = Editor(DeniedOutcome(outcome='cancelled'))
-        with pytest.raises(GatewayClientError, match='model_switch_cancelled'):
+        agent._conn = Editor(None if unsupported else DeniedOutcome(outcome='cancelled'))
+        with pytest.raises(RequestError, match='model_switch_cancelled') as refused:
             await agent.set_session_model(model_id='pricey', session_id=owner.sid)
+        assert refused.value.code == -32602
         assert owner.state() == before and [p.get('confirm') for p in owner.mutations] == [None]
         assert asked[0][0] == owner.sid and asked[0][1] == ['allow_once', 'deny']
 

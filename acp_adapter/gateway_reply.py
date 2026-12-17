@@ -49,7 +49,23 @@ class GatewayReplyMixin:
         flushed them at turn end. Shared by ``message.complete`` and a retry's terminal receipt."""
         remainder = self._final_remainder(aid, payload)
         if remainder and self._conn:
+            if payload.get("outcome") == "failed":
+                from agent.redact import redact_for_egress
+                remainder = redact_for_egress(remainder, urls=True)
             await self._conn.session_update(session_id=editor_id, update=self._chunk(sid, remainder))
+        progress_line = payload.get("progress_line_final")
+        if progress_line is not None and self._conn and payload.get("outcome") != "cancelled":
+            prompts = "prompt" if progress_line == 1 else "prompts"
+            notice = (f"\n\n⚠️ Turn ended on a progress line, not a final answer, after {progress_line} "
+                      f"continuation {prompts}; the deliverable may be missing.")
+            await self._conn.session_update(session_id=editor_id, update=self._chunk(sid, notice))
+        output_cap = payload.get("output_cap_hit")
+        if output_cap and self._conn and payload.get("outcome") != "cancelled":
+            notice = f"\n\n⚠️ Reply stopped: it was cut off twice this turn (output cap {output_cap:,} tokens)."
+            await self._conn.session_update(session_id=editor_id, update=self._chunk(sid, notice))
+        jobs_notice = payload.get("owned_jobs_notice")
+        if jobs_notice and self._conn and payload.get("outcome") != "cancelled":
+            await self._conn.session_update(session_id=editor_id, update=self._chunk(sid, jobs_notice))
         self._end_message(sid)
         await self._flush_open_tools(sid, editor_id, aid)
 

@@ -3,10 +3,10 @@ import asyncio
 from unittest.mock import AsyncMock
 
 import pytest
+from acp.exceptions import RequestError
 from acp.schema import TextContentBlock
 
 from acp_adapter.gateway_server import GatewayACPAgent
-from hermes_cli.gateway_client import GatewayClientError
 
 
 def agent_with_admission():
@@ -63,7 +63,7 @@ async def test_refused_reattach_after_a_replay_gap_still_fails_the_pump():
 async def test_failed_admission_raises_without_poisoning_the_next_success():
     agent = agent_with_admission()
     await complete(agent, 'current', 'failed', 'The admitted turn failed.')
-    with pytest.raises(GatewayClientError, match='admitted_turn_failed'):
+    with pytest.raises(RequestError, match='admitted_turn_failed'):
         await agent.prompt([TextContentBlock(type='text', text='hello')], 's')
     assert 'current' not in agent._terminals
     await complete(agent, 'current', 'completed', 'Operation interrupted: quoted model text')
