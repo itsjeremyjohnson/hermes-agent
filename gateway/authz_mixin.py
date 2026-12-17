@@ -173,6 +173,24 @@ def _normalize_nostr_allow_entries(entries: set) -> set:
     return set(entries) | {h for e in entries if e.lower().startswith("npub1") and (h := _npub_to_hex(e))}
 
 
+
+def _google_chat_email_candidate(source) -> Optional[str]:
+    """Email on this Google Chat event, as an email grant rather than a resource alias.
+
+    Parity mode puts the exact ``users/{id}`` on ``user_id`` and the event email on
+    ``user_id_alt``. Only that email is added to the existing Google Chat pairing and
+    allowlist checks. Other platforms do not consult ``user_id_alt`` here, and
+    case-distinct resource ids are not folded together.
+    """
+    platform = getattr(getattr(source, "platform", None), "value", None)
+    if platform != "google_chat":
+        return None
+    alt = str(getattr(source, "user_id_alt", "") or "").strip()
+    if not alt or "@" not in alt or alt.startswith("users/"):
+        return None
+    return alt
+
+
 def _principal_matches_allowlist(source, user_id: str, allowed_ids: set) -> bool:
     """Whether *user_id* (under any platform-specific alias) is in *allowed_ids*."""
     check_ids = {user_id}
@@ -200,6 +218,9 @@ def _principal_matches_allowlist(source, user_id: str, allowed_ids: set) -> bool
         hex_user = _npub_to_hex(user_id) if user_id.startswith("npub") else None
         if hex_user:
             check_ids.add(hex_user)
+    email = _google_chat_email_candidate(source)
+    if email:
+        check_ids.add(email)
     return bool(check_ids & allowed_ids)
 
 
@@ -659,7 +680,76 @@ class GatewayAuthorizationMixin:
             return None
         return self._own_policy_authorizes_scope(source, user_id, is_group, adapter_profile)
 
+    def _google_chat_scope_allows(self, adapter, source, user_id: str, group: bool, adapter_profile) -> Optional[bool]:
+        """Live allowlist check for one Google Chat parity-mode scope; None defers to GATEWAY_ALLOW_ALL_USERS."""
+        email = _google_chat_email_candidate(source) or ""
+        if group:
+            group_policy = self._adapter_policy(source.platform, "group", adapter_profile)
+            if group_policy == "disabled":
+                return False
+            if group_policy not in {"allowlist", "open"}:
+                return None
+            if not source.chat_id:
+                return False
+            if group_policy == "open":
+                # An explicit space denial overrides the global allow-all fallback.
+                group_entry = getattr(adapter, "_group_entry", None)
+                entry = group_entry(source.chat_id) if callable(group_entry) else None
+                if isinstance(entry, dict) and not entry.get("enabled", True):
+                    return False
+                if not (isinstance(entry, dict) and entry.get("allow_from")):
+                    return None
+            is_group_allowed = getattr(adapter, "_is_group_allowed", None)
+            group_sender_matches = getattr(adapter, "_group_sender_matches", None)
+            if not (callable(is_group_allowed) and callable(group_sender_matches)):
+                return False
+            return bool(is_group_allowed(source.chat_id)) and bool(
+                group_sender_matches(source.chat_id, user_id, email)
+            )
+        dm_policy = self._adapter_policy(source.platform, "dm", adapter_profile)
+        if dm_policy == "disabled":
+            return False
+        if dm_policy != "allowlist":
+            return None
+        dm_check = getattr(adapter, "_is_dm_allowed", None)
+        if not callable(dm_check):
+            return False
+        return bool(dm_check(user_id)) or (bool(email) and email != user_id and bool(dm_check(email)))
+
+    def _google_chat_live_allowlist_authorizes(
+        self, source, user_id: str, is_group: bool, adapter_profile
+    ) -> Optional[bool]:
+        """Re-verify Google Chat source-parity YAML allowlists against the live adapter.
+
+        Durable admission (``session_envelope._validate_native``), replay (``check_native_route``),
+        and plugin injection call ``_is_user_authorized(..., allow_adapter_delegation=False)`` so a
+        stored route cannot rubber-stamp a prior intake decision. Google Chat parity mode keeps
+        per-space sender lists in ``extra.groups[space].users`` (and DM lists in ``extra.allow_from``
+        / ``allowFrom``) rather than env vars or top-level ``group_allow_from``. Checking the live
+        adapter predicates enforces current membership and revocations on admission and replay.
+        """
+        if getattr(getattr(source, "platform", None), "value", None) != "google_chat":
+            return None
+        adapter = self._authorization_adapter(source.platform, profile=adapter_profile)
+        if adapter is None or getattr(adapter, "enforces_own_access_policy", False) is not True:
+            return None
+        if not str(getattr(source, "chat_type", "") or "").strip():
+            verdicts = (
+                self._google_chat_scope_allows(adapter, source, user_id, True, adapter_profile),
+                self._google_chat_scope_allows(adapter, source, user_id, False, adapter_profile),
+            )
+            if any(v is False for v in verdicts):
+                return False
+            if all(v is True for v in verdicts):
+                return True
+            return None
+        return self._google_chat_scope_allows(adapter, source, user_id, is_group, adapter_profile)
+
     def _own_policy_authorizes_scope(self, source, user_id, is_group, adapter_profile) -> Optional[bool]:
+        if getattr(getattr(source, "platform", None), "value", None) == "google_chat":
+            adapter = self._authorization_adapter(source.platform, profile=adapter_profile)
+            if adapter is not None and callable(getattr(adapter, "_group_sender_matches", None)):
+                return self._google_chat_scope_allows(adapter, source, user_id, is_group, adapter_profile)
         if is_group and self._adapter_group_has_sender_allowlist(source.platform, source.chat_id, profile=adapter_profile):
             return True
         if self._adapter_policy(source.platform, "group" if is_group else "dm", adapter_profile) != "allowlist":
@@ -671,7 +761,12 @@ class GatewayAuthorizationMixin:
             adapter = self._authorization_adapter(source.platform, profile=adapter_profile)
             dm_check = getattr(adapter, "_is_dm_allowed", None) if adapter is not None else None
             if callable(dm_check):
-                return bool(dm_check(user_id))
+                if dm_check(user_id):
+                    return True
+                email = _google_chat_email_candidate(source)
+                if email and email != user_id:
+                    return bool(dm_check(email))
+                return False
         return True
 
     def _adapter_extra_allowlist_authorizes(self, source, user_id, is_group) -> bool:
@@ -925,8 +1020,14 @@ class GatewayAuthorizationMixin:
         # Pairing store: a first-class grant created only by an operator approving a code. Honored as
         # a UNION with the allowlist (approval also mirrors into it).
         pairing_store = self._pairing_store_for(source)
-        if pairing_store is not None and pairing_store.is_approved(source.platform.value if source.platform else "", user_id):
-            return True
+        if pairing_store is not None:
+            platform_name = source.platform.value if source.platform else ""
+            if pairing_store.is_approved(platform_name, user_id):
+                return True
+            # Same email grant the legacy user_id check used. The resource id is not rewritten.
+            email = _google_chat_email_candidate(source)
+            if email and email != user_id and pairing_store.is_approved(platform_name, email):
+                return True
 
         platform_allowlist = _auth_env(platform_allow_env)
         group_user_allowlist = _auth_env(_GROUP_USER_ENV.get(source.platform, "")) if is_group_or_forum else ""
@@ -935,12 +1036,17 @@ class GatewayAuthorizationMixin:
 
         if not (platform_allowlist or group_user_allowlist or group_chat_allowlist or global_allowlist):
             # No env allowlist: own-policy adapters gate at intake (see _own_policy_authorizes).
-            if allow_adapter_delegation and self._adapter_flag(source.platform, "enforces_own_access_policy", adapter_profile):
-                verdict = self._own_policy_authorizes(source, user_id, is_group, adapter_profile)
+            own_policy = self._adapter_flag(source.platform, "enforces_own_access_policy", adapter_profile)
+            if own_policy:
+                if allow_adapter_delegation:
+                    verdict = self._own_policy_authorizes(source, user_id, is_group, adapter_profile)
+                else:
+                    verdict = self._google_chat_live_allowlist_authorizes(source, user_id, is_group, adapter_profile)
                 if verdict is not None:
                     return verdict
-            if self._adapter_extra_allowlist_authorizes(source, user_id, is_group):
-                return True
+            if not (own_policy and getattr(source.platform, "value", None) == "google_chat"):
+                if self._adapter_extra_allowlist_authorizes(source, user_id, is_group):
+                    return True
             return _env_truthy("GATEWAY_ALLOW_ALL_USERS")
 
         if is_group_or_forum and source.chat_id:

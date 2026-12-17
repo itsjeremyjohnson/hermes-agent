@@ -151,6 +151,7 @@ def arm_surface_turn(agent, notes=(), voice_turn=False, spoken_reply=False):
     (agent/voice_turn_route.py::voice_turn_note) and the must-deliver notes
     that ride the current user message (never the system prompt). Assigned unconditionally so a
     reused agent never replays a stale note or route."""
+    from gateway.session_local_mcp import missing_editor_note
     # An attached viewer can change how a local reply is rendered, not the session's
     # platform, tools or delivery policy. A legacy submit returns to the launch format.
     surface = (_surface_turn.get() or {}).get('surface')
@@ -167,4 +168,4 @@ def arm_surface_turn(agent, notes=(), voice_turn=False, spoken_reply=False):
     agent._spoken_reply_pending = bool(spoken_reply) or surface_voice_turn()
     agent._voice_aside_pending = ((_surface_turn.get() or {}).get('voice_aside') or {}).get('mode')
     agent._gateway_turn_context_notes = '\n\n'.join(
-        note for note in (*notes, surface_turn_note(agent)) if note)
+        note for note in (*notes, surface_turn_note(agent), missing_editor_note()) if note)

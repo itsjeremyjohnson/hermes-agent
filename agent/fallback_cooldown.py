@@ -87,7 +87,10 @@ def _arm_rate_limit_cooldown(
     convert through a duration so wall-clock epoch values never enter the deadline comparison.
     Missing, invalid, or expired provider resets retain the 60s → 2m → ... → 4h fallback.
     Only arm when leaving the primary: chain-switching from an active fallback means the primary
-    was not the failing source. Return the armed cooldown in seconds, or None when not armed.
+    was not the failing source. A re-arm keeps the later of the current and the new deadline, so a
+    fallback on the primary's provider that 429s cannot shorten a live cooldown; the
+    log line reports the cooldown that remains. Return the armed cooldown in seconds, or None when
+    not armed.
     """
     if reason not in _RATE_LIMIT_FAILOVER_REASONS:
         return None
@@ -102,12 +105,39 @@ def _arm_rate_limit_cooldown(
     else:
         backoff_seconds = min(60 * (2 ** backoff_count), 14400)
         source = "exponential fallback"
-    agent._rate_limited_until = hermes_time.deadline_clock() + backoff_seconds
+    now = hermes_time.deadline_clock()
+    current_until = getattr(agent, "_rate_limited_until", 0) or 0
+    if current_until > now + backoff_seconds:
+        source = f"{source}; the later deadline already set stands"
+    agent._rate_limited_until = max(current_until, now + backoff_seconds)
+    remaining = math.ceil(agent._rate_limited_until - now)
     logging.info(
         "Rate-limit backoff level %d: cooldown %d s (%.1f min, backoff#%d, %s)",
-        backoff_count, backoff_seconds, backoff_seconds / 60, backoff_count + 1, source,
+        backoff_count, remaining, remaining / 60, backoff_count + 1, source,
     )
     return backoff_seconds
+
+
+def _skip_rate_limited_primary(agent, fb_route) -> bool:
+    """True while a cooldown holds the agent on an activated fallback and the chain entry resolves
+    to ``_primary_runtime``, both in bound form (``bound_route``; the provider label as written).
+    The walk's same-backend rule
+    compares a candidate only with the route the agent is on, and a chain edit restarts the walk
+    from the top, so without this an entry that copies the primary could send a
+    request to the rate-limited primary. Once the cooldown has ended or the primary is restored,
+    such an entry is an ordinary fallback again."""
+    primary = getattr(agent, "_primary_runtime", None) or {}
+    rate_limited_until = getattr(agent, "_rate_limited_until", 0) or 0
+    if not (primary and getattr(agent, "_fallback_activated", False) and rate_limited_until > hermes_time.deadline_clock()):
+        return False
+    from agent.backend_identity import bound_route, should_skip_candidate
+    primary_route = bound_route(primary.get("provider"), primary.get("model"), str(primary.get("base_url") or ""),
+                                set_by="init")
+    if not should_skip_candidate(fb_route, primary_route):
+        return False
+    logger.warning("Fallback skip: chain entry %s/%s resolves to the primary, which is in a rate-limit cooldown",
+                   fb_route.provider, fb_route.model)
+    return True
 
 
 def _mark_entitlement_rejected_model(agent, api_error) -> bool:

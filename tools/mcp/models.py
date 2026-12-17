@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
+import functools
 import hashlib
 import json
 import logging
@@ -80,6 +82,9 @@ _MAX_BACKOFF_SECONDS = 60
 _RECYCLED_RECONNECT_TIMEOUT = 15.0
 _PARKED_RETRY_INTERVAL = 300
 _PARKED_PROBE_BACKOFF_MAX = 3600
+# An unbroken run of HTTP 429s this short is a rate limit, not a broken server: it backs off
+# without charging the reconnect budget and keeps the server's tools offered.
+_RATE_LIMIT_GRACE_SECONDS = 900
 _STDIO_RESPAWN_WAIT_SEC = 15.0
 _DEFAULT_KEEPALIVE_INTERVAL = 180
 _MIN_KEEPALIVE_INTERVAL = 5
@@ -122,6 +127,13 @@ def _mcp_registry_scope() -> Optional[str]:
     session_scope = current_session_tool_scope()
     if session_scope is not None:
         return session_scope
+    return _profile_registry_scope()
+
+
+def _profile_registry_scope() -> Optional[str]:
+    """The registry scope ``_mcp_registry_scope`` gives with no session tool scope bound: the
+    profile overlay under a multiplexer, else None. An editor session's scope adds to it; a
+    server the session does not hold itself resolves here (``_owner_scope``)."""
     from agent.secret_scope import serves_routed_profile  # health: allow PLC0415 -- lazy runtime scope
 
     if not serves_routed_profile():
@@ -179,6 +191,14 @@ def _resolve_tool_timeout(config: dict) -> float:
 
 def _jittered(seconds: float) -> float:
     return max(0.0, seconds * random.uniform(1.0 - _BACKOFF_JITTER, 1.0 + _BACKOFF_JITTER))
+
+
+def _rate_limit_grace_active(server: Any) -> bool:
+    """True while ``server`` is in an unbroken run of HTTP 429s that began less than
+    ``_RATE_LIMIT_GRACE_SECONDS`` ago. The tool check and the call path read it from other
+    threads, so it reads one attribute and tolerates test doubles without it."""
+    since = getattr(server, "_rate_limited_since", None)
+    return isinstance(since, float) and time.monotonic() - since < _RATE_LIMIT_GRACE_SECONDS
 
 
 def _env_ref_name(ref: str) -> str:
@@ -308,9 +328,67 @@ def _key_visible_in_scope(key: ServerKey, scope: Optional[str]) -> bool:
     return _key_scope(key) == scope or scope in _store.tool_scopes.get(key, ())
 
 
+def _scope_holds(name: str, scope: Optional[str]) -> bool:
+    """Whether *scope* (None: the bare, unscoped key) has connection state of its own for *name*
+    (live, lazily registered or connecting), or adopted a shared connection. Lock-free read:
+    callers may hold ``_store.lock``."""
+    own = _server_key(name, scope, current=False)
+    if own in _store.servers or own in _store.lazy_configs or own in _store.connecting:
+        return True
+    return scope is not None and any(scope in scopes and _key_name(key) == name
+                                     for key, scopes in list(_store.tool_scopes.items()))
+
+
+def _owner_scope(name: str) -> Optional[str]:
+    """The registry scope that owns *name* for the current caller.
+
+    A session tool scope (an ACP/T3 editor session) adds the editor's own servers to the profile's;
+    it does not replace them. A name the session holds nothing for, while its profile holds it,
+    belongs to the profile. Editor servers are named per session
+    (``gateway.session_local_mcp._server_names``), so a profile server never shadows one.
+    """
+    from tools.registry import current_session_tool_scope  # health: allow PLC0415 -- avoid registry<->mcp cycle
+
+    scope = _mcp_registry_scope()
+    if scope is None or scope != current_session_tool_scope() or _scope_holds(name, scope):
+        return scope
+    profile = _profile_registry_scope()
+    return profile if _scope_holds(name, profile) else scope
+
+
+@contextlib.contextmanager
+def _owning_scope(name: str):
+    """Run a call to *name* in the scope that owns it: with the session tool scope unbound when the
+    server is the profile's, so its connection, trust, cost, breaker and reconnect bookkeeping all
+    land under the profile and a session teardown never claims it."""
+    from tools.registry import current_session_tool_scope, session_tool_scope  # health: allow PLC0415 -- avoid registry<->mcp cycle
+
+    session = current_session_tool_scope()
+    if session is None or _owner_scope(name) == session:
+        yield
+        return
+    with session_tool_scope(None):
+        yield
+
+
+def _bind_owning_scope(name: str, handler: Callable) -> Callable:
+    """*handler* for a tool of server *name*, run in the scope that owns that server. The handler
+    factories in ``tools.mcp.handlers`` apply it, so every entry point (the registry and plugins'
+    ``ctx.call_mcp``) gets it."""
+    @functools.wraps(handler)
+    def run(*args, **kwargs):
+        with _owning_scope(name):
+            return handler(*args, **kwargs)
+    return run
+
+
 def _resolve_server_key(name: str, scope: Optional[str] = None, *, current: bool = True) -> ServerKey:
+    """The connection key a call to *name* from *scope* must use: the scope's own connection
+    (live or lazily registered) when it has one, else a shared connection it adopted, else its own
+    (not yet existing) key so bookkeeping lands under this scope. With *current*, a profile server
+    read from inside a session tool scope resolves to the profile's (``_owner_scope``)."""
     if scope is None and current:
-        scope = _mcp_registry_scope()
+        scope = _owner_scope(name)
     own = _server_key(name, scope, current=False)
     if scope is None or own in _store.servers or own in _store.lazy_configs:
         return own

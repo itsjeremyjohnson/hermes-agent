@@ -4,13 +4,13 @@ from types import SimpleNamespace
 
 import acp
 import pytest
+from acp.exceptions import RequestError
 
 from acp_adapter.gateway_server import GatewayACPAgent
 from gateway.config import GatewayConfig
 from gateway.session import SessionStore
 from gateway.session_authority import initialize_session_authority
 from gateway.session_controls import AuthorityConnection
-from hermes_cli.gateway_client import GatewayClientError
 from tests.acp_adapter.test_gateway_submit_retry import Wire
 from tests.waiting import async_wait_until
 
@@ -55,7 +55,7 @@ async def test_repeated_prompt_after_slash_command_is_new_work(tmp_path, monkeyp
     agent._snapshots[s] = await wire.rpc('session.resume', session_id=s)
     agent._event_task = asyncio.create_task(agent._events())
     try:
-        with pytest.raises(GatewayClientError, match='outcome is unknown'):
+        with pytest.raises(RequestError, match='outcome is unknown'):
             await agent.prompt([acp.text_block('yes')], s)
         await async_wait_until(lambda: 'ACK_yes' in updates, timeout=5, what='the lost-ack reply update')
         # Read-only slash work between the lost-ack prompt and the deliberate repeat.

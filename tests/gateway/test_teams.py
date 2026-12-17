@@ -1559,6 +1559,45 @@ class TestTeamsRequireMention:
         assert adapter.handle_message.await_count == (1 if dispatched else 0)
         assert adapter._fetch_attachment_bytes.await_count == (1 if dispatched else 0)
 
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("conversation_type", ["channel", "groupChat"])
+    @pytest.mark.parametrize("wake_words, text, mentioned_id, dispatched", [
+        ("atlas, helper", "Atlas check this", None, True),
+        ("atlas, helper", "@Atlas check this", None, True),
+        ("atlas, helper", "hey atlas, please look", None, True),
+        (" , @ATLAS, , atlas, @Helper ", "Helper, please look", None, True),
+        ("atlas, helper", "normal chatter", None, False),
+        ("atlas, helper", "the atlases are here", None, False),
+        ("atlas, helper", "<at>Atlas</at> hello", "29:someone-else", False),
+        ("atlas, helper", "<at>Atlas</at> hey helper", "29:someone-else", True),
+        ("", "Atlas check this", None, False),
+        (None, "@Atlas check this", None, False),
+    ])
+    async def test_wake_word_gate_before_attachment_caching(
+        self, monkeypatch, conversation_type, wake_words, text, mentioned_id, dispatched,
+    ):
+        monkeypatch.setenv("TEAMS_REQUIRE_MENTION", "true")
+        monkeypatch.delenv("TEAMS_WAKE_WORDS", raising=False)
+        if wake_words is not None:
+            monkeypatch.setenv("TEAMS_WAKE_WORDS", wake_words)
+        adapter = self._make_adapter()
+        adapter._cache_attachment = AsyncMock(wraps=adapter._cache_attachment)
+        ctx = MagicMock(activity=self._activity(conversation_type, text=text, mentioned_id=mentioned_id))
+
+        await adapter._on_message(ctx)
+
+        if dispatched:
+            adapter.handle_message.assert_awaited_once()
+            adapter._cache_attachment.assert_awaited_once()
+        else:
+            adapter.handle_message.assert_not_called()
+            adapter._cache_attachment.assert_not_called()
+
+    @pytest.mark.parametrize("wake_words", [[" @Atlas ", "", "atlas", "Helper"], ("Atlas", "Helper")])
+    def test_wake_word_config_accepts_sequences(self, monkeypatch, wake_words):
+        monkeypatch.delenv("TEAMS_WAKE_WORDS", raising=False)
+        assert TeamsAdapter._parse_wake_words(_make_config(wake_words=wake_words)) == ("atlas", "helper")
+
     @pytest.mark.parametrize("yaml_value, env_value, expected", [
         (None, None, False),      # opt-in: absent key leaves every conversation ungated
         (True, None, True),

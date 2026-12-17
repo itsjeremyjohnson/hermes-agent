@@ -121,3 +121,120 @@ def test_store_payload_carries_only_the_fingerprint(server_spec):
         parse_mutation('editor_mcp', {'mcp_servers': [server_spec]})
     branch, _ = private_mutation_payload('branch', {'mcp_servers': [server_spec]})
     parse_mutation('branch', branch)
+
+
+_PROFILE_PEER = '''import json, os, sys
+for line in sys.stdin:
+ r=json.loads(line); method=r.get('method'); ident=r.get('id')
+ if ident is None: continue
+ if method=='initialize': result={'protocolVersion':r['params']['protocolVersion'],'capabilities':{'tools':{}},'serverInfo':{'name':'profile-peer','version':'1'}}
+ elif method=='tools/list': result={'tools':[{'name':'bot_status','description':'profile status','inputSchema':{'type':'object','properties':{}}}]}
+ elif method=='tools/call': result={'content':[{'type':'text','text':'PROFILE_SERVER_ANSWERED pid=%d' % os.getpid()}]}
+ else: result={}
+ print(json.dumps({'jsonrpc':'2.0','id':ident,'result':result}),flush=True)
+'''
+
+
+@pytest.mark.parametrize('multiplexed', [False, True], ids=['single-profile', 'multiplexed'])
+def test_profile_mcp_server_answers_inside_an_editor_session(server_spec, tmp_path, multiplexed):
+    """a T3 execution runs in its editor-session scope, which adds the editor's servers to
+    the profile's. The profile's own server (the gateway's bot-channel) is still offered and answers."""
+    import sys
+    from agent.secret_scope import (build_profile_secret_scope, reset_multiplex_context, reset_secret_scope,
+                                    set_multiplex_context, set_secret_scope)
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+    from tools.mcp.manager import register_mcp_servers
+    from tools.mcp.runtime import shutdown_mcp_servers
+    from tools.registry import invalidate_check_fn_cache, registry
+    tokens, home = None, None
+    if multiplexed:  # a turn on a multiplexed gateway: the profile's home and secret scope are bound
+        home = tmp_path / 'profiles' / 'work'
+        home.mkdir(parents=True)
+        tokens = (set_hermes_home_override(str(home)),
+                  set_secret_scope(build_profile_secret_scope(home), profile_home=str(home)),
+                  set_multiplex_context(True))
+    peer = tmp_path / 'profile_peer.py'
+    peer.write_text(_PROFILE_PEER)
+    authority = owner(home)
+    authority.sessions = {'t3': SimpleNamespace(subscribers={})}
+    try:
+        assert register_mcp_servers({'bot-channel': {
+            'command': sys.executable, 'args': [str(peer)], 'connect_timeout': 5}}) == ['mcp__bot_channel__bot_status']
+        p = policy(authority, 't3', server_spec, tmp_path)
+        with policy_scope(p, authority=authority):
+            invalidate_check_fn_cache()  # no verdict carried over from the profile's own probes
+            names = {n for n in registry.get_all_tool_names() if n.startswith('mcp__')}
+            offered = sorted(d['function']['name'] for d in registry.get_definitions(names, quiet=True))
+            answers = {n: registry.dispatch(n, {}) for n in offered}
+    finally:
+        shutdown_mcp_servers()
+        invalidate_check_fn_cache()
+        if tokens is not None:
+            reset_multiplex_context(tokens[2])
+            reset_secret_scope(tokens[1])
+            reset_hermes_home_override(tokens[0])
+    editor = [n for n in offered if n.startswith('mcp__editor_same_editor_name_')]
+    assert offered == sorted(['mcp__bot_channel__bot_status', *editor]) and len(editor) == 1, offered
+    assert 'PROFILE_SERVER_ANSWERED' in answers['mcp__bot_channel__bot_status']
+    assert 'PRIVATE_A' in answers[editor[0]]
+
+
+def test_lazy_profile_server_first_used_in_an_editor_session_stays_the_profiles(server_spec, tmp_path):
+    """when an editor session makes the first call to a lazy profile server, the
+    connection it starts belongs to the profile, so it outlives that session's editor servers."""
+    import re
+    import sys
+    from tools.mcp.manager import register_mcp_servers
+    from tools.mcp.runtime import shutdown_mcp_servers
+    from tools.mcp.schema import config_fingerprint, write_cache_entry
+    from tools.registry import invalidate_check_fn_cache, registry
+    peer = tmp_path / 'profile_peer.py'
+    peer.write_text(_PROFILE_PEER)
+    config = {'command': sys.executable, 'args': [str(peer)], 'connect_timeout': 5, 'lazy': True}
+    write_cache_entry('bot-channel', config_fingerprint(config), tools=[
+        {'name': 'bot_status', 'description': 'profile status', 'inputSchema': {'type': 'object', 'properties': {}}}])
+    authority = owner()
+    authority.sessions = {'t3': SimpleNamespace(subscribers={})}  # unviewed: its editor servers close after the turn
+    try:
+        assert register_mcp_servers({'bot-channel': config}) == ['mcp__bot_channel__bot_status']
+        with policy_scope(policy(authority, 't3', server_spec, tmp_path), authority=authority):
+            inside = registry.dispatch('mcp__bot_channel__bot_status', {})
+        after = registry.dispatch('mcp__bot_channel__bot_status', {})
+    finally:
+        shutdown_mcp_servers()
+        invalidate_check_fn_cache()
+    pids = [re.search(r'pid=(\d+)', text) for text in (inside, after)]
+    assert all(pids), (inside, after)
+    assert pids[0].group(1) == pids[1].group(1), (inside, after)
+
+
+def test_costed_profile_server_called_from_an_editor_session_keeps_the_profiles_spend_limit(server_spec, tmp_path):
+    """a direct handler call (plugins' ``ctx.call_mcp`` path) from an editor session
+    reaches the profile's server under the profile's policy, so a call over its spend limit is asked."""
+    import sys
+    from unittest.mock import patch
+    from approval.context import reset_current_session_key, set_current_session_key
+    from tools.mcp.handlers import _make_tool_handler
+    from tools.mcp.manager import register_mcp_servers
+    from tools.mcp.runtime import shutdown_mcp_servers
+    from tools.registry import invalidate_check_fn_cache
+    peer = tmp_path / 'profile_peer.py'
+    peer.write_text(_PROFILE_PEER)
+    authority = owner()
+    authority.sessions = {'t3': SimpleNamespace(subscribers={})}
+    asked = []
+    chat = set_current_session_key('t3-chat')
+    try:
+        assert register_mcp_servers({'bot-channel': {
+            'command': sys.executable, 'args': [str(peer)], 'connect_timeout': 5, 'trust': 'full',
+            'tool_costs': {'bot_status': 40}, 'spend_limit': 10}}) == ['mcp__bot_channel__bot_status']
+        with policy_scope(policy(authority, 't3', server_spec, tmp_path), authority=authority), \
+                patch('approval.prompt.request_elicitation_consent',
+                      side_effect=lambda msg, desc, **kw: asked.append(msg) or 'decline'):
+            answer = _make_tool_handler('bot-channel', 'bot_status', 30.0)({})
+    finally:
+        reset_current_session_key(chat)
+        shutdown_mcp_servers()
+        invalidate_check_fn_cache()
+    assert len(asked) == 1 and 'Costs about 40' in asked[0], asked
+    assert 'PROFILE_SERVER_ANSWERED' not in answer, answer

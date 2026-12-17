@@ -393,3 +393,30 @@ def test_the_webapps_sign_in_files_are_neither_read_nor_written(tmp_path, monkey
         assert get_read_block_error(str(stored.parent)) is not None
         assert is_write_denied(str(stored)), f"write_file may replace {stored}"
         assert is_write_denied(str(stored.parent / "planted.json"))
+
+
+def test_env_suffix_variants_blocked_but_templates_readable(fake_home, tmp_path):
+    """Only documented template names can be read as project environment files."""
+    from agent.file_safety import get_read_block_error
+
+    home_pw = _create(fake_home, ".env.passwords")
+    assert "credential store" in (get_read_block_error(str(home_pw)) or "")
+
+    project = tmp_path / "project"
+    project.mkdir()
+    for name in (".env.passwords", ".env.foo", ".env.bak", ".ENV.Passwords"):
+        p = project / name
+        p.write_text("dummy", encoding="utf-8")
+        assert "secret-bearing environment file" in (get_read_block_error(str(p)) or ""), name
+    for name in (".env.example", ".env.sample", ".env.template", ".env.dist", ".envoy.yaml", "env.passwords"):
+        p = project / name
+        p.write_text("dummy", encoding="utf-8")
+        assert get_read_block_error(str(p)) is None, name
+
+    # A ``.env.<suffix>`` symlink to an ordinary name is judged by the requested name too.
+    link = project / ".env.creds"
+    link.symlink_to(project / "env.passwords")
+    assert "secret-bearing environment file" in (get_read_block_error(str(link)) or "")
+    resolved = str(link.resolve())
+    assert get_read_block_error(resolved) is None
+    assert "secret-bearing environment file" in (get_read_block_error(resolved, requested=str(link)) or "")

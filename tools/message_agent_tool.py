@@ -24,14 +24,15 @@ from bots.dm_delivery import MESSAGE_MAX_CHARS, Sender, _default_home, _err
 logger = logging.getLogger(__name__)
 
 MESSAGE_AGENT_TOOL_NAME = "message_agent"
+_OMITTED = object()
 
 # Fan-out bound: one combined runner holds one sub-runner per target.
 FAN_OUT_MAX = 8
 
 
-def message_agent_tool_schema() -> dict:
+def message_agent_tool_schema(*, manager: bool = False) -> dict:
     """OpenAI-format schema for ``message_agent`` (injected, not registered)."""
-    return {
+    schema = {
         "type": "function",
         "function": {
             "name": MESSAGE_AGENT_TOOL_NAME,
@@ -85,6 +86,11 @@ def message_agent_tool_schema() -> dict:
         },
     }
 
+    if manager:
+        from tools.bot_mode_batch import configure_manager_schema
+        configure_manager_schema(schema)
+    return schema
+
 
 def message_agent_authorized(agent: Any) -> bool:
     """The ``message_agent`` gate: a protocol-enabled agent whose session is a managed
@@ -120,7 +126,7 @@ def ensure_message_agent_tool(agent: Any) -> bool:
                 return False
             if agent.tools is None:
                 agent.tools = []
-            agent.tools.append(message_agent_tool_schema())
+            agent.tools.append(message_agent_tool_schema(manager=getattr(agent, "_bot_mode_manager", False) is True))
         # Success means BOTH halves hold: a tool-surface rebuild (compaction, MCP refresh)
         # can keep the schema while valid_tool_names is republished without it, and an
         # advertised-but-nondispatchable tool sends the model hunting for shellouts (#96105).
@@ -146,11 +152,22 @@ def _wants_reply(value: Any) -> bool:
     return str(value).strip().lower() not in ("false", "0", "no")
 
 
-def message_agent_tool(target: str = "", message: str = "", task_id: Optional[str] = None, agent: Any = None,
-                       expects_reply: Any = True, cancel: str = "", constraints: str = "", expecting: str = "") -> str:
+def message_agent_tool(target: Any = _OMITTED, message: Any = _OMITTED, task_id: Optional[str] = None, agent: Any = None,
+                       expects_reply: Any = _OMITTED, cancel: Any = _OMITTED, constraints: Any = _OMITTED,
+                       expecting: Any = _OMITTED, assignments: Any = _OMITTED) -> str:
     """Deliver ``message`` to ``target``'s Bot Chat (several comma-separated targets fan out),
     or withdraw the caller's own request ``cancel``. Returns a JSON ack/error.
     ``agent`` is the calling AIAgent — used for the Bot Chat gate and sender identity."""
+    if assignments is not _OMITTED:
+        from tools.bot_mode_batch import dispatch_batch
+        mixed = any(v is not _OMITTED for v in (target, message, expects_reply, cancel, constraints, expecting))
+        return dispatch_batch(assignments, mixed_form=mixed, task_id=task_id, agent=agent)
+    target = "" if target is _OMITTED else target
+    message = "" if message is _OMITTED else message
+    expects_reply = True if expects_reply is _OMITTED else expects_reply
+    cancel = "" if cancel is _OMITTED else cancel
+    constraints = "" if constraints is _OMITTED else constraints
+    expecting = "" if expecting is _OMITTED else expecting
     home = _agent_home(agent)
     try:
         from bots.roster_probe import (

@@ -20,9 +20,10 @@ managed service), live there only, and a named profile's copy may be stale or an
 
 from __future__ import annotations
 
+import contextlib
 import copy
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Iterator, Optional, Tuple
 
 from agent.safe_worker_policy import worker_config_snapshot
 from hermes_cli import config as _config
@@ -269,3 +270,44 @@ def load_root_config() -> dict[str, Any]:
     from hermes_cli.config_store import ConfigLayer, ConfigStore
 
     return ConfigStore.root().read(ConfigLayer.MERGED)
+
+
+@contextlib.contextmanager
+def profile_env_scope(home: Path) -> Iterator[None]:
+    """Resolve ``${VAR}`` refs from profile *home*'s config against *home*'s OWN secret scope for the body.
+    A read made inside ANOTHER profile's scope (a satellite's cron fire reading the default profile's Bot Chat
+    policy or the primary's ``profile_routes``; a routed session's agent build or RPC reading the launch
+    profile's config) otherwise resolves every ref against the wrong ``.env``: the target's own values come
+    back as the other profile's values or as literal placeholders, and each miss warns "is not set".
+    Without a stamped scope, or inside *home*'s own, the body runs in the caller's scope unchanged."""
+    from agent.secret_scope import (
+        build_profile_secret_scope, current_secret_scope_home, reset_secret_scope, set_secret_scope)
+    from hermes_cli.profile_env import is_process_home
+    from hermes_constants import hermes_home_key
+
+    home = Path(home)
+    bound_home = current_secret_scope_home()
+    if bound_home is None or hermes_home_key(bound_home) == hermes_home_key(home):
+        yield
+        return
+    # The scope each home's own turns run in: the launch profile keeps its env-only (systemd / ``op run``)
+    # values under its files (``launch_secret_scope``, unstamped); any other home gets the scope the CLI
+    # lane hands the target's child (served_profile_child_env(target_home=...)).
+    if is_process_home(home):
+        from tui_gateway.launch_profile_policy import launch_secret_scope
+        token = set_secret_scope(launch_secret_scope(home))
+    else:
+        token = set_secret_scope(build_profile_secret_scope(home), profile_home=str(home))
+    try:
+        yield
+    finally:
+        reset_secret_scope(token)
+
+
+def load_profile_config_effective(home: Path) -> dict[str, Any]:
+    """``load_user_config_effective`` for profile *home*'s ``config.yaml``, its refs resolved under
+    :func:`profile_env_scope`. Without a stamped scope, or inside *home*'s own, this is exactly
+    ``load_user_config_effective``."""
+    home = Path(home)
+    with profile_env_scope(home):
+        return load_user_config_effective(home / "config.yaml")

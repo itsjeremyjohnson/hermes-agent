@@ -1466,6 +1466,32 @@ def _build_chat_completions_kwargs(agent, api_messages, tools_for_api, reasoning
     )
 
 
+def _hold_to_hard_output_cap(agent, api_kwargs):
+    """An operator hard cap (ACP ``agent.max_output_tokens``) is the last word on a built request:
+    the transports raise output budgets after the caller's value (Anthropic manual thinking to
+    budget + 4096, Gemini thinking to 65,535), and truncation boosts, overflow and 402 clamps ride
+    the ephemeral cap. Clamps every output field the wire carries; no-op without a hard cap."""
+    cap = getattr(agent, "_hard_output_cap", None)
+    if not isinstance(cap, int) or not isinstance(api_kwargs, dict):
+        return api_kwargs
+    if agent.api_mode == "anthropic_messages":
+        from agent.anthropic_adapter import cap_anthropic_output
+        cap_anthropic_output(api_kwargs, cap)
+    elif agent.api_mode == "bedrock_converse":
+        inference = api_kwargs.get("inferenceConfig")
+        if isinstance(inference, dict) and (inference.get("maxTokens") or 0) > cap:
+            from agent.anthropic_adapter import fit_thinking_budget
+            inference["maxTokens"] = cap
+            fit_thinking_budget(api_kwargs.get("additionalModelRequestFields"), cap)
+    else:
+        extra_body = api_kwargs.get("extra_body")
+        for fields in (api_kwargs, extra_body if isinstance(extra_body, dict) else {}):
+            for key in ("max_tokens", "max_completion_tokens", "max_output_tokens"):
+                if isinstance(fields.get(key), int) and fields[key] > cap:
+                    fields[key] = cap
+    return api_kwargs
+
+
 def build_api_kwargs(agent, api_messages: list, tools_for_api: list | None = None) -> dict:
     """Build the keyword arguments dict for the active API mode.
 
@@ -1476,7 +1502,7 @@ def build_api_kwargs(agent, api_messages: list, tools_for_api: list | None = Non
     """
     from agent.opencode_affinity import merge_session_affinity_headers
 
-    kwargs = _build_api_kwargs_for_mode(agent, api_messages, tools_for_api)
+    kwargs = _hold_to_hard_output_cap(agent, _build_api_kwargs_for_mode(agent, api_messages, tools_for_api))
     return merge_session_affinity_headers(
         kwargs,
         getattr(agent, "provider", None),
@@ -1861,14 +1887,14 @@ def _candidate_pool_exhausted(agent, fb_provider: str, fb_model: str) -> bool:
 
 
 def _should_skip_fallback_candidate(agent, fb: dict, fb_key: tuple, fb_provider: str, fb_model: str, unavailable: set) -> bool:
-    """True when the entry is already unavailable, malformed, locally unusable, or resolves
-    to the backend that just failed (falling back to it would loop the failure)."""
+    """True when the entry is already unavailable, malformed, locally unusable, resolves to the backend
+    that just failed (falling back to it would loop the failure), or is the primary in its cooldown."""
     if fb_key in unavailable:
         logger.debug("Fallback skip: %s previously marked unavailable", fb_key)
         return True
     if not fb_provider or not fb_model:
         return True
-    from agent.fallback_cooldown import _is_entitlement_rejected
+    from agent.fallback_cooldown import _is_entitlement_rejected, _skip_rate_limited_primary
     if _is_entitlement_rejected(agent, fb_provider, fb_model):
         logger.info("Fallback skip: %s/%s was rejected as unentitled for this account", fb_provider, fb_model)
         return True
@@ -1884,16 +1910,16 @@ def _should_skip_fallback_candidate(agent, fb: dict, fb_key: tuple, fb_provider:
     # are owned by agent.backend_identity — do not re-implement comparisons here.
     # Skip entries that resolve to the same backend that just failed — falling back to it loops the failure.
     # See #22548, #62984, #70893.
-    from agent.backend_identity import BackendIdentity, should_skip_candidate
-    current_ident = BackendIdentity.build(provider=getattr(agent, "provider", ""),
-        model=getattr(agent, "model", ""), base_url=str(getattr(agent, "base_url", "") or ""))
-    fb_ident = BackendIdentity.build(provider=fb_provider, model=fb_model, base_url=(fb.get("base_url") or ""))
-    if should_skip_candidate(fb_ident, current_ident):
+    from agent.backend_identity import bound_route, should_skip_candidate
+    current = bound_route(getattr(agent, "provider", ""), getattr(agent, "model", ""), str(getattr(agent, "base_url", "") or ""),
+        set_by="binder" if getattr(agent, "_fallback_activated", False) else "init")
+    fb_route = bound_route(fb_provider, fb_model, fb.get("base_url") or "", set_by="config")
+    if should_skip_candidate(fb_route, current):
         logger.warning(
             "Fallback skip: chain entry %s/%s resolves to the same backend as the current one (%s)",
-            fb_provider, fb_model, current_ident.base_url or current_ident.provider)
+            fb_provider, fb_model, current.base_url or current.provider)
         return True
-    return False
+    return _skip_rate_limited_primary(agent, fb_route)
 
 
 def _update_fallback_context_compressor(agent) -> None:
@@ -2156,7 +2182,7 @@ def _anthropic_summary_attempt(agent, api_messages: list, api_request_id: str):
             model=agent.model, messages=prepare_audio_for_route(agent, api_messages), tools=None, max_tokens=agent.max_tokens,
             reasoning_config=agent.reasoning_config, is_oauth=agent._is_anthropic_oauth,
             preserve_dots=agent._anthropic_preserve_dots(), base_url=getattr(agent, "_anthropic_base_url", None))
-        ant_kw = _merge_nous_portal_messages_extra_body(agent, ant_kw, api_messages)
+        ant_kw = _hold_to_hard_output_cap(agent, _merge_nous_portal_messages_extra_body(agent, ant_kw, api_messages))
         response = _managed_summary_call(
             agent, api_request_id, ant_kw, agent._interruptible_api_call, retry_count=retry_count)
         return _summary_text(agent, response, strip_tool_prefix=agent._is_anthropic_oauth)

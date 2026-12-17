@@ -11,11 +11,15 @@ from dataclasses import dataclass
 import logging
 from typing import Any, Callable, Dict, Literal, Optional
 
+from agent.agent_runtime_helpers_progress import looks_like_progress_line
 from agent.message_metadata import append_message
 from agent.reasoning_promotion import answer_in_reasoning_capability
 from agent.repetition_guard import STOP_PATH_MIN_CHARS, is_runaway_repetition
 from agent.stream_delivery import publish_held_final_row, settle_handoff_hold
 from agent.turn_failure_copy import stamp_failure
+from agent.turn_owned_jobs import (
+    OWNED_JOBS_NUDGE_LIMIT, acp_turn_end_jobs, log_owned_jobs_nudge, owned_jobs_nudge,
+)
 from agent.turn_empty_response import (
     housekeeping_reply_line, recover_empty_response, take_housekeeping_reply_line,
 )
@@ -61,6 +65,11 @@ class FinalResponseVerdict:
     _pending_verification_response_previewed: Any
     api_call_count: int
     result: Optional[dict[str, Any]] = None
+    # Continuation prompts before a "break" that still ended on a progress line after tool work
+    #, else None; ``finalize_turn`` copies it into ``result["progress_line_final"]``.
+    progress_line_final: Optional[int] = None
+    # Owned-jobs re-prompts spent this turn, at most OWNED_JOBS_NUDGE_LIMIT.
+    owned_jobs_nudges: int = 0
 
 
 def _bare_marker_after_reply(agent: Any, final_response: Any, *, truncated_parts: Any = None,
@@ -183,7 +192,7 @@ def finish_text_response(
     _preflight_compression_blocked: Any, codex_ack_continuations: Any,
     truncated_response_parts: Any, length_continue_retries: Any,
     _pending_verification_response: Any, _pending_verification_response_previewed: Any,
-    effective_task_id: Any,
+    effective_task_id: Any, turn_tool_results: int = 0, owned_jobs_nudges: int = 0,
 ) -> FinalResponseVerdict:
     """Finish (or defer) a text-only assistant response in the original guard order. Every
     continuation path sets ``final_response = None`` so an acknowledgment never suppresses
@@ -191,7 +200,10 @@ def finish_text_response(
     stop gates accept it."""
     from agent.conversation_loop import (
         _CODEX_ACK_CONTINUATION_NUDGE, _DEGENERATE_FINAL_NUDGE, _DROPPED_TOOLCALL_NUDGE_CONTENT,
+        _PROGRESS_LINE_FINAL_NUDGE,
     )
+
+    progress_line_final: Optional[int] = None
 
     def _verdict(action: str, result: Optional[dict[str, Any]] = None) -> FinalResponseVerdict:
         return FinalResponseVerdict(
@@ -205,6 +217,8 @@ def finish_text_response(
             _pending_verification_response_previewed=_pending_verification_response_previewed,
             api_call_count=api_call_count,
             result=result,
+            progress_line_final=progress_line_final if action == "break" else None,
+            owned_jobs_nudges=owned_jobs_nudges,
         )
 
     _promoted = _promoted_reasoning_answer(agent, assistant_message, finish_reason, messages, api_call_count)
@@ -285,11 +299,15 @@ def finish_text_response(
         and _tool_rows > 0
         and looks_like_degenerate_final(_stall_text, user_message=user_message)
     )
-    # Precedence: an announced next action outranks the fragment shape; the codex ack is last.
+    _progress_line = _progress_line_after_tool_work(agent, _stall_text, turn_tool_results)
+    # Precedence: an announced next action outranks the fragment shape, the fragment outranks
+    # the progress line; the codex ack is last.
     if _stall_continue_intent:
         _continuation_kind = "stall"
     elif _degenerate_final:
         _continuation_kind = "degenerate"
+    elif _progress_line and codex_ack_continuations < 2:
+        _continuation_kind = "progress"
     elif (
         _ack_mode != "off"
         and agent.valid_tool_names
@@ -303,39 +321,28 @@ def finish_text_response(
     else:
         _continuation_kind = None
     if _continuation_kind:
-        if _continuation_kind == "stall":
-            logger.info(
-                "Stall guard: turn ending on trailing continue-"
-                "intent with no tool calls — re-prompting to act "
-                "(%d/2)", codex_ack_continuations + 1,
-            )
-        elif _continuation_kind == "degenerate":
-            logger.warning(
-                "Degenerate final: %d-char fragment %r ended the turn after %d tool result(s) — "
-                "re-prompting (%d/2)", len(_stall_text), _stall_text[:40], _tool_rows,
-                codex_ack_continuations + 1,
-            )
+        _log_continuation(
+            _continuation_kind, _stall_text, _tool_rows, turn_tool_results, codex_ack_continuations + 1,
+        )
         codex_ack_continuations += 1
-        interim_msg = agent._build_assistant_message(assistant_message, "incomplete")
-        if _promoted:
-            # Same sidecar as the final row: the wire copy must carry the promoted text, not only
-            # ``reasoning_content``, or the continuation replays an empty assistant turn.
-            interim_msg["api_content"] = final_response
-        append_message(messages, interim_msg)
-        agent._emit_interim_assistant_message(interim_msg)
-        append_message(messages, {
-            "role": "user",
-            "content": (
-                _DEGENERATE_FINAL_NUDGE if _continuation_kind == "degenerate"
-                else _CODEX_ACK_CONTINUATION_NUDGE
-            ),
-        })
-        agent._session_messages = messages
+        _append_continuation(
+            agent, messages, assistant_message, final_response if _promoted else None,
+            {"degenerate": _DEGENERATE_FINAL_NUDGE, "progress": _PROGRESS_LINE_FINAL_NUDGE}.get(
+                _continuation_kind, _CODEX_ACK_CONTINUATION_NUDGE),
+        )
         # An acknowledgment is non-final: its text must not suppress iteration-limit
         # summarization if the continuation exhausts budget.
         final_response = None
         return _verdict("continue")
 
+    # Own counter, apart from the shared continuation budget above.
+    if _nudge_owned_jobs(agent, messages, assistant_message, final_response if _promoted else None, owned_jobs_nudges):
+        owned_jobs_nudges += 1
+        final_response = None
+        return _verdict("continue")
+
+    # Continuations spent before a progress line ends the turn; see _progress_line_final_flag.
+    _progress_line_flag = codex_ack_continuations if _progress_line else None
     codex_ack_continuations = 0
 
     final_response, _joined = _absorb_continuation_fragments(final_response, truncated_response_parts, messages)
@@ -439,6 +446,7 @@ def finish_text_response(
             final_msg["api_content"] = final_response
         else:
             final_msg["content"] = final_response
+    progress_line_final = _progress_line_final_flag(agent, final_response, _progress_line_flag, api_call_count)
     publish_held_final_row(agent, final_msg, final_response, _joined)
 
     append_message(messages, final_msg)
@@ -458,3 +466,95 @@ def finish_text_response(
     if not agent.quiet_mode:
         agent._safe_print(f"🎉 Conversation completed after {api_call_count} OpenAI-compatible API call(s)")
     return _verdict("break")
+
+
+def _progress_line_after_tool_work(agent: Any, text: str, turn_tool_results: int) -> bool:
+    """Progress-line final: the turn did real tool work and then stopped on the
+    kind of line the model narrates beside a tool call ("All evidence gathered — writing
+    REPORT.md now."), with no tool call. Stall-guard knob only: unlike the degenerate kind it
+    must hold on chat_completions routes, where ``intent_ack_continuation: auto`` is off.
+
+    Tool work is ``turn_tool_results``, the WHOLE turn's tool-result rows as the tool rounds
+    produced them, not a scan of ``messages``: nudges, stop-gate and steer rows, and compaction
+    all rewrite ``messages`` after the tool round, and a re-prompted model that answers with
+    another progress line and no tool call has still done the turn's tool work. That one count
+    serves both the continue branch and the flag."""
+    return (
+        bool(getattr(agent, "_stall_guards", True))
+        and turn_tool_results > 0
+        and looks_like_progress_line(text)
+    )
+
+
+def _nudge_owned_jobs(
+    agent: Any, messages: Any, assistant_message: Any, promoted_text: Optional[str], spent: int,
+) -> bool:
+    """Re-prompt a text stop that would end an ACP turn while background jobs the agent started
+    still run: T3 stops the adapter's scope, and every job in it, once a delegated
+    turn ends. True when the nudge was appended; ``spent`` is this turn's count so far."""
+    # A cancel normally leaves the loop before this point; the check covers one landing after intake.
+    if spent >= OWNED_JOBS_NUDGE_LIMIT or getattr(agent, "_interrupt_requested", False):
+        return False
+    jobs = acp_turn_end_jobs(agent)
+    if not jobs:
+        return False
+    log_owned_jobs_nudge(jobs, spent + 1)
+    _append_continuation(agent, messages, assistant_message, promoted_text, owned_jobs_nudge(jobs))
+    return True
+
+
+def _log_continuation(kind: str, text: str, tool_rows: int, turn_tool_results: int, attempt: int) -> None:
+    """Log why a text stop is being re-prompted (``attempt`` of 2)."""
+    if kind == "stall":
+        logger.info(
+            "Stall guard: turn ending on trailing continue-intent with no tool calls — "
+            "re-prompting to act (%d/2)", attempt,
+        )
+    elif kind == "degenerate":
+        logger.warning(
+            "Degenerate final: %d-char fragment %r ended the turn after %d tool result(s) — "
+            "re-prompting (%d/2)", len(text), text[:40], tool_rows, attempt,
+        )
+    elif kind == "progress":
+        logger.warning(
+            "Progress-line final: %d-char line %r ended the turn after %d tool result(s) — "
+            "re-prompting (%d/2)", len(text), text[:60], turn_tool_results, attempt,
+        )
+
+
+def _append_continuation(
+    agent: Any, messages: Any, assistant_message: Any, promoted_text: Optional[str], nudge: str,
+) -> None:
+    """Append the interim assistant row and the continuation ``nudge`` user row."""
+    interim_msg = agent._build_assistant_message(assistant_message, "incomplete")
+    if promoted_text is not None:
+        # Same sidecar as the final row: the wire copy must carry the promoted text, not only
+        # ``reasoning_content``, or the continuation replays an empty assistant turn.
+        interim_msg["api_content"] = promoted_text
+    append_message(messages, interim_msg)
+    agent._emit_interim_assistant_message(interim_msg)
+    append_message(messages, {"role": "user", "content": nudge})
+    agent._session_messages = messages
+
+
+def _progress_line_final_flag(
+    agent: Any, final_response: str, continuations: Optional[int], api_call_count: int,
+) -> Optional[int]:
+    """The ``progress_line_final`` count for a "break", or None.
+
+    A progress line that still ends a turn which did tool work is flagged, not passed off as
+    the deliverable: the "break" verdict carries the count to ``finalize_turn``, which sets
+    ``result["progress_line_final"]``, and the ACP adapter appends a visible notice. A verbatim
+    repeat after the nudge is flagged too. On a real answer that obeyed the nudge, the answer
+    is still delivered but carries a false "may be missing" notice the parent may act on;
+    accepting a stuck model's line silently is exactly the failure, which costs more.
+    Checked on the delivered text: a length continuation or a plugin transform that turned the
+    line into a longer reply clears the flag."""
+    if continuations is None or not looks_like_progress_line(final_response):
+        return None
+    logger.warning(
+        "Progress-line final: turn ended on %r after tool work and %d continuation prompt(s) "
+        "(model=%s provider=%s api_calls=%d) — flagging the reply as missing its deliverable",
+        final_response[:60], continuations, agent.model, agent.provider, api_call_count,
+    )
+    return continuations

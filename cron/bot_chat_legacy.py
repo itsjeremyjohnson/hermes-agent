@@ -34,6 +34,18 @@ def defer(key: str, job: dict, content: str, home: Path, *, for_failure: bool) -
             home=str(home), for_failure=for_failure, sequence=time.time_ns()), fsync_dir=True, mode=0o600)
 
 
+def read_pending(delivery_id: str) -> dict | None:
+    """Read one of this profile's deferred records without transferring it."""
+    if not delivery_id or Path(delivery_id).name != delivery_id:
+        return None
+    path = get_hermes_home().resolve() / "cron" / "bot_chat_pending" / f"{delivery_id}.json"
+    try:
+        record = json.loads(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return None
+    return record if isinstance(record, dict) and record.get("id") == delivery_id else None
+
+
 def _queued(root: Path) -> list[tuple[Path, dict]]:
     found = []
     for path in root.glob("*.json"):
@@ -80,7 +92,8 @@ def deferrable_failure(exc: Exception) -> str | None:
 def park(job: dict, key: str, content: str, home: Path, target: str, *, for_failure: bool, why: str) -> str:
     """Park a never-admitted output under its delivery id; a later tick admits it (``drain_legacy_pending``)."""
     defer(key, job, content, home, for_failure=for_failure)
-    job.setdefault("_bot_chat_delivery_receipts", {})[target] = {"status": "queued", "delivery_id": key}
+    job.setdefault("_bot_chat_delivery_receipts", {})[target] = {
+        "status": "queued", "delivery_id": key, "home": str(home)}
     return f"{target} queued (receipt {key}): {why}; admitted once it clears"
 
 

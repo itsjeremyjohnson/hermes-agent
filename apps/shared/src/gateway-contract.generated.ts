@@ -2011,6 +2011,7 @@ export interface GroupsPeerRegisterResult {
 export interface BotRelayRosterSyncParams {
   profile?: string | null
   agents?: RelayAgentRow[] | null
+  relay_id?: string | null
 }
 /** A roster row the Desktop pushes (``bots/relay.py::_normalize_roster_row``); invalid rows are dropped server-side, so the shape stays open. */
 export interface RelayAgentRow {
@@ -2028,6 +2029,7 @@ export interface BotRelayRosterSyncResult {
 }
 export interface BotRelayOutboxDrainParams {
   profile?: string | null
+  relay_id?: string | null
 }
 export interface BotRelayOutboxDrainResult {
   envelopes: RelayEnvelope[]
@@ -3977,8 +3979,9 @@ export interface CompressionSummary {
   [key: string]: unknown
 }
 export interface SessionInterruptParams {
-  session_id: string
   profile?: string | null
+  session_id?: string | null
+  stored_session_id?: string | null
   expected_hosted_task_id?: string | null
   resume?: boolean | null
 }
@@ -6517,6 +6520,9 @@ export interface MessageCompletePayload {
   response_previewed?: boolean | null
   response_reused?: boolean | null
   response_transformed?: boolean | null
+  progress_line_final?: number | null
+  output_cap_hit?: number | null
+  owned_jobs_notice?: string | null
   billing?: BillingBlock | null
   failure_reason?: string | null
   rendered?: string | null

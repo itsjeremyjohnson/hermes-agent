@@ -16,13 +16,17 @@ logger = logging.getLogger("gateway.run")
 
 
 def _profile_session_db_probe(profile_home: Path) -> Optional[Any]:
-    """The goals-cached store handle for *profile_home*; None when unavailable."""
+    """The goals-cached store handle for *profile_home*; None when unavailable. Opening the store reads
+    *profile_home*'s ``database:`` config, so a poller spawned inside another profile's turn opens it in
+    *profile_home*'s own env scope."""
+    from hermes_cli.config_effective import profile_env_scope
     from hermes_cli.goals.manager import _get_session_db
     from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
     token = set_hermes_home_override(str(profile_home))
     try:
-        return _get_session_db()
+        with profile_env_scope(Path(profile_home)):
+            return _get_session_db()
     except Exception:
         logger.debug("session-db probe failed for %s", profile_home, exc_info=True)
         return None

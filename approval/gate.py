@@ -124,13 +124,35 @@ def _denial_breaker_addendum(session_key: str) -> str:
 # instead of only hearing "denied". Ported from qwibitai/nanoclaw#2832.
 _gateway_queues: dict[str, list] = {}        # session_key → [_ApprovalEntry, …]
 _gateway_notify_cbs: dict[str, object] = {}  # session_key → callable(approval_data)
+# Sessions whose notifier has no human reader: a /v1/runs run whose client polls status but never
+# answers approvals. See ``_deny_without_waiting``.
+_gateway_unanswered: set[str] = set()
 
 
-def register_gateway_notify(session_key: str, cb) -> None:
+def register_gateway_notify(session_key: str, cb, *, answerable: bool = True) -> None:
     """Register ``cb(approval_data: dict) -> None`` for sending approval requests. The callback
-    bridges sync→async: it runs in the agent thread and must schedule the send on the loop."""
+    bridges sync→async: it runs in the agent thread and must schedule the send on the loop.
+
+    ``answerable=False`` marks a client that cannot answer approvals. The notifier stays
+    registered, so the session still counts as attended and the smart-approval guardian
+    still decides, but an approval that would wait for a human resolves at once under
+    ``approvals.unattended_mode: deny`` (see ``_deny_without_waiting``)."""
     with _lock:
         _gateway_notify_cbs[session_key] = cb
+        if answerable:
+            _gateway_unanswered.discard(session_key)
+        else:
+            _gateway_unanswered.add(session_key)
+
+
+def _deny_without_waiting(session_key: str) -> bool:
+    """True when nobody can answer *session_key*'s approval and ``unattended_mode`` is deny.
+
+    Under ``unattended_mode: approve`` this stays False and the approval waits as before, so a
+    client that marks itself unanswerable can only make an approval stricter, never looser."""
+    with _lock:
+        unanswered = session_key in _gateway_unanswered
+    return unanswered and approval_context._get_unattended_approval_mode() == "deny"
 
 
 def unregister_gateway_notify(session_key: str) -> None:
@@ -138,6 +160,7 @@ def unregister_gateway_notify(session_key: str) -> None:
     waits survive until their worker ends or the session is cleared."""
     with _lock:
         _gateway_notify_cbs.pop(session_key, None)
+        _gateway_unanswered.discard(session_key)
         queue = _gateway_queues.get(session_key, [])
         for entry in list(queue):
             # A background child's wait stays answerable when its lease can still deliver prompts.

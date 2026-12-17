@@ -75,6 +75,7 @@ from session_rules.turns import (
     _LENGTH_CONTINUATION_DROPPED_TOOLS_PREFIX,
     _LENGTH_CONTINUATION_NETWORK_STUB,
     _LENGTH_CONTINUATION_OUTPUT_LIMIT,
+    _PROGRESS_LINE_FINAL_NUDGE,
 )
 
 logger = logging.getLogger(__name__)
@@ -722,7 +723,9 @@ def _bot_chat_prompt_stale(agent, stored_prompt: str | None) -> bool:
             home = _agent_home(agent)
         except Exception:
             pass
-        if stored_prompt_capability_stale(stored_prompt, home):
+        if stored_prompt_capability_stale(
+            stored_prompt, home, manager=getattr(agent, "_bot_mode_manager", False) is True
+        ):
             return True
         if not getattr(agent, "_bot_mode_protocol", True):
             return False
@@ -1506,6 +1509,15 @@ class _LoopState:
     # is set ONLY if it becomes the final response (#65919).
     _pending_verification_response: Any = None
     _pending_verification_response_previewed: bool = False
+    # finish_text_response's "break" verdict sets it when the turn ended on a progress line after
+    # tool work; every other text-response verdict resets it to None.
+    progress_line_final: Optional[int] = None
+    # Tool-result rows this turn's tool rounds produced. run_tool_round adds each
+    # round's rows as it appends them, so compaction, nudges, stop-gate and steer rows that
+    # rewrite ``messages`` later cannot change it. A new turn starts at 0.
+    turn_tool_results: int = 0
+    # ACP owned-jobs re-prompts spent this turn; finish_text_response counts them.
+    owned_jobs_nudges: int = 0
     # MoA guidance retained across a pre-API compression, rebased next iteration (no second fan-out).
     pending_moa_prepared_request: Any = None
     # Failed requests on the current route this turn (on_session_end ``failure_attempts``).
@@ -1717,8 +1729,10 @@ def _run_conversation_turn(
     # a failed compression-tip adoption is reported only against its own turn; the
     # thinking-only-truncation one-shot must not survive an interrupted turn; credential-
     # pool refresh tallies cap same-entry refreshes on a persistent 401 (#26080); usage
-    # for on_turn_complete() stays None on turns that never reach a response.
+    # for on_turn_complete() stays None on turns that never reach a response; a hard output
+    # cap's one truncation recovery is per turn (turn_truncation._hard_cap_spent).
     agent._delivered_interim_texts = set()
+    agent._capped_truncations = 0
     agent._incremental_persistence_failed = False
     agent._last_persistence_error_cause = None
     agent._compression_adoption_failed = False

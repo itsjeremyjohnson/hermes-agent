@@ -5,9 +5,9 @@ from unittest.mock import AsyncMock, call
 
 import acp
 import pytest
+from acp.exceptions import RequestError
 
 from acp_adapter.gateway_server import GatewayACPAgent
-from hermes_cli.gateway_client import GatewayClientError
 from tests.waiting import async_wait_until
 
 
@@ -36,7 +36,7 @@ async def test_editor_follower_reports_unknown_without_poisoning_other_sessions(
     if not before_ack:
         await asyncio.sleep(0)
         await agent._project(unknown)
-    with pytest.raises(GatewayClientError, match='unknown_execution: do not resend accepted input'):
+    with pytest.raises(RequestError, match='unknown_execution: do not resend accepted input'):
         await asyncio.wait_for(submitted, 5)
     agent._gateway.rpc.assert_awaited_once()
     assert agent._failure is None
@@ -49,7 +49,7 @@ async def test_editor_refuses_new_prompt_until_lost_turn_is_resolved():
     agent._gateway = AsyncMock()
     agent._snapshots['s'] = {'pending': [{'admission_id': 'lost', 'status': 'unknown'}]}
     agent._gateway.rpc.return_value = {'pending': [{'admission_id': 'lost', 'status': 'unknown'}]}
-    with pytest.raises(GatewayClientError, match='unknown_execution'):
+    with pytest.raises(RequestError, match='unknown_execution'):
         await asyncio.wait_for(agent.prompt([acp.text_block('new input')], 's'), 5)
     agent._gateway.rpc.assert_awaited_once_with('session.resume', session_id='s')
 
@@ -73,7 +73,7 @@ async def test_editor_rechecks_lost_turn_after_discard_in_another_viewer():
         return {'admission_id': 'next'}
 
     agent._gateway.rpc.side_effect = rpc
-    with pytest.raises(GatewayClientError, match='unknown_execution'):
+    with pytest.raises(RequestError, match='unknown_execution'):
         await agent.prompt([acp.text_block('still blocked')], 's')
     assert 'prompt.submit' not in calls
 
@@ -171,7 +171,7 @@ async def test_unknown_refresh_orders_pending_state_independently_of_reply_event
         assert agent._conn.session_update.await_args.kwargs['update'].content.text == 'Follower answer'
         release.set()
         if newer_pending:
-            with pytest.raises(GatewayClientError, match='unknown_execution'):
+            with pytest.raises(RequestError, match='unknown_execution'):
                 await asyncio.wait_for(prompt, 5)
         else:
             assert (await asyncio.wait_for(prompt, 5)).stop_reason == 'end_turn'
@@ -227,7 +227,7 @@ async def test_resumed_unknown_turn_names_the_existing_discard_recovery():
     }[method]
     await agent.load_session(cwd='/', session_id='s')
     notice = agent._conn.session_update.await_args.kwargs['update'].content.text
-    with pytest.raises(GatewayClientError) as refused:
+    with pytest.raises(RequestError) as refused:
         await agent.prompt([acp.text_block('new input')], 's')
     for text in (notice, str(refused.value)):
         assert 'sessions discard s' in text and f'/discard {lost}' in text, text
@@ -293,5 +293,5 @@ async def test_editor_own_lost_turn_reports_unknown_not_end_turn(yield_between):
     submitted = asyncio.create_task(agent.prompt([acp.text_block('work')], 's'))
     await asyncio.sleep(0)
     await lose_worker()
-    with pytest.raises(GatewayClientError, match='unknown_execution'):
+    with pytest.raises(RequestError, match='unknown_execution'):
         await asyncio.wait_for(submitted, 5)

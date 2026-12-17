@@ -22,6 +22,9 @@ from approval.human_wait import activity_heartbeat, human_wait_window
 
 logger = logging.getLogger("approval.gate")
 
+# Cancel cause for a session whose client cannot answer approvals (see ``_await_gateway_decision``).
+UNANSWERABLE_CLIENT = "this run's client cannot answer approvals and approvals.unattended_mode is deny"
+
 
 class _ApprovalEntry:
     """One pending dangerous-command approval inside a gateway session."""
@@ -185,6 +188,11 @@ def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict, *,
     the leader, so the followers fall through to ONE fresh prompt they coalesce on."""
     from approval import gate as _approval
     from agent.terminal_approval_batch import approval_published, preparing_terminal_approval, register_prepared_approval
+
+    if _approval._deny_without_waiting(session_key):
+        logger.info("Approval for session %s denied at once: its client cannot answer approvals "
+                    "and approvals.unattended_mode is deny", session_key)
+        return {"resolved": False, "choice": None, "reason": None, "cancelled": UNANSWERABLE_CLIENT}
 
     primary_key = approval_data.get("pattern_key", "")
     if surface == "gateway":

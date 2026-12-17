@@ -137,6 +137,13 @@ def test_url_validation_redaction_and_liveness_status() -> None:
     for bad in ("ftp://example.com/mcp", "javascript:alert(1)", "http:///missing-host", ""):
         with pytest.raises(InvalidMcpUrlError):
             _validate_remote_mcp_url("s", bad)
+    # The refusal names the URL only as scheme, host and port: userinfo, path, query and a value httpx
+    # would quote back (a password typed where the port goes) never reach the message.
+    for bad, shown in (("ftp://svc:SECRETPW@mcp.example.com/SECRETPATH?token=SECRETQ", "<redacted-url>"),
+                       ("https://mcp.example.com:SECRETPORT/mcp", "<redacted-url>")):
+        with pytest.raises(InvalidMcpUrlError) as refused:
+            _validate_remote_mcp_url("s", bad)
+        assert shown in str(refused.value) and "SECRET" not in str(refused.value)
 
     redacted = _sanitize_error("failed Bearer tok-secret-99 https://example.com/mcp?api_key=sk-12345")
     assert "tok-secret-99" not in redacted

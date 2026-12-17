@@ -27,7 +27,9 @@ LEAKS = {**SUPERVISOR_LEAKS, 'HERMES_ACCEPT_HOOKS': '1', 'HERMES_KANBAN_TASK': '
          # A terminal running under a systemd service: not the daemon's own supervisor.
          'INVOCATION_ID': 'terminal-scope', 'JOURNAL_STREAM': '8:1',
          # A process below a Type=notify gateway: the unit's notify socket and watchdog are its main PID's.
-         'NOTIFY_SOCKET': '/run/user/1000/systemd/notify', 'WATCHDOG_USEC': '30000000', 'WATCHDOG_PID': '4242'}
+         'NOTIFY_SOCKET': '/run/user/1000/systemd/notify', 'WATCHDOG_USEC': '30000000', 'WATCHDOG_PID': '4242',
+         # A wake run's marker: the daemon it starts would refuse every later session's send.
+         'SESSION_WAKE_RUN': '1'}
 
 
 @pytest.mark.platforms("linux")

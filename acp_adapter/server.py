@@ -12,7 +12,7 @@ import os
 import threading
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Deque, Optional
 
 import acp
@@ -34,7 +34,7 @@ from acp_adapter.events import (
 )
 from acp_adapter.model_catalog import build_model_state, fallback_model_state
 from acp_adapter import modes as _modes
-from acp_adapter.permissions import make_approval_callback
+from acp_adapter.permissions import make_approval_callback, make_turn_scoped_request_permission
 from acp_adapter.provenance import session_provenance_meta
 from acp_adapter.session import SessionManager, SessionState, _expand_acp_enabled_toolsets
 from acp_adapter.tools import build_tool_complete, build_tool_start, coerce_tool_args
@@ -52,6 +52,22 @@ _executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="acp-agent")
 
 # ListSessionsRequest has no client-side limit; clients paginate via `cursor`/`next_cursor`.
 _LIST_SESSIONS_PAGE_SIZE = 50
+
+# Cap on the turn-failure text sent to the client as a JSON-RPC error message.
+_TURN_ERROR_MAX_CHARS = 1000
+
+
+def _turn_failure_error(exc: BaseException) -> acp.RequestError:
+    """JSON-RPC internal error for a turn that raised. ACP clients render a RequestError's
+    message (T3 Code shows only "Provider turn failed." for anything else), so it carries
+    the exception as one redacted, bounded line. Redacted before flattening and truncation so
+    a multi-line or cut-off secret never escapes the scrub."""
+    from agent.redact import redact_for_egress
+
+    text = " ".join(redact_for_egress(f"Hermes ACP turn failed: {type(exc).__name__}: {exc}", urls=True).split())
+    if len(text) > _TURN_ERROR_MAX_CHARS:
+        text = text[:_TURN_ERROR_MAX_CHARS - 1] + "\u2026"
+    return acp.RequestError(-32603, text)
 
 
 def _flatten_history_text(value: Any) -> str:
@@ -273,6 +289,9 @@ class _TurnCallbacks:
     streamed: bool = False
     tool_call_ids: Any = None
     tool_call_meta: Any = None
+    # Set when this turn's agent run returns: approval bridges built for the turn stop asking the
+    # client, so work that outlives it (async delegation, background review) cannot.
+    turn_ended: threading.Event = field(default_factory=threading.Event)
 
 
 class HermesACPAgent(SlashCommandsMixin, acp.Agent):
@@ -338,17 +357,35 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
 
     def _build_model_state(self, state: SessionState) -> SessionModelState | None:
         """Authenticated providers + models, from the shared Hermes inventory (same substrate
-        as ``hermes model``/TUI/dashboard) so the selector isn't just the current curated list."""
-        model = str(state.model or getattr(state.agent, "model", "") or "").strip()
-        provider = getattr(state.agent, "provider", None) or detect_provider() or "openrouter"
+        as ``hermes model``/TUI/dashboard) so the selector isn't just the current curated list.
+        The profile's configured model leads as ``default``, current while the session runs that
+        provider and model and no fallback is active."""
+        from acp_adapter.model_catalog import profile_default, runs_profile_default, with_profile_default
+
+        provider, model, on_fallback = self._session_route(state)
+        picker = None
         try:
             picker = build_model_state(model, provider, str(getattr(state.agent, "base_url", "") or ""))
-            if picker is not None:
-                return picker
         except Exception:
             logger.debug("Could not build ACP model state", exc_info=True)
+        if picker is None:
+            picker = fallback_model_state(model, provider)
+        configured = profile_default()
+        on_default = not on_fallback and configured is not None and runs_profile_default(configured, provider, model)
+        return with_profile_default(picker, configured, on_default=on_default)
 
-        return fallback_model_state(model, provider)
+    @staticmethod
+    def _session_route(state: SessionState) -> tuple[str, str, bool]:
+        """``(provider, model, on_fallback)`` the session runs, keyed the way picker ids are. On an active
+        fallback the agent's own model is the one it calls; ``state.model`` still names the primary."""
+        from acp_adapter.model_catalog import agent_provider_identity
+
+        agent = state.agent
+        on_fallback = getattr(agent, "_fallback_activated", False) is True
+        live = getattr(agent, "model", "") if on_fallback else ""
+        model = str(live or state.model or getattr(agent, "model", "") or "").strip()
+        provider = agent_provider_identity(agent, on_fallback=on_fallback) or detect_provider() or "openrouter"
+        return provider, model, on_fallback
 
     def _switch_model(
         self, state: SessionState, raw_model: str, *, keep_endpoint: bool = False
@@ -359,11 +396,14 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
         agent route — the same catalog/alias/credential validation as CLI/gateway/TUI ``/model``
         — so ACP never hands the session a model no provider can serve. ``provider:model`` picker
         ids become ``--provider``. ACP never persists. ``keep_endpoint`` carries base_url/api_mode
-        over when the provider is unchanged."""
+        over when the provider is unchanged. ``default`` is the profile's configured route."""
+        from acp_adapter.model_catalog import PROFILE_DEFAULT_MODEL_ID
         from hermes_cli.config import get_compatible_custom_providers, load_config
         from hermes_cli.model_switch import switch_model
         from hermes_cli.models import parse_model_input
 
+        if raw_model.strip() == PROFILE_DEFAULT_MODEL_ID:
+            return self._switch_to_profile_default(state)
         # Prefer the route's named form (``custom:<name>``): it compares equal against
         # switch_model's target_provider, which is named too, and an agent whose provider is
         # empty (a resume that fell back) must never pin the old endpoint under a new
@@ -391,6 +431,29 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
             endpoint = {
                 "base_url": getattr(state.agent, "base_url", None), "api_mode": getattr(state.agent, "api_mode", None)
             }
+        self._rebuild_agent(state, new_model=new_model, target_provider=target_provider, **endpoint)
+        return self._record_switch(state, current_provider, current_model, target_provider, new_model)
+
+    def _switch_to_profile_default(self, state: SessionState) -> tuple[str | None, str, str]:
+        """``_switch_model`` for ``default``: rebuild with no model or provider override, so ``_make_agent``
+        builds the route a new session gets from the profile config now. Always a rebuild, so it also picks up
+        config edits made since the session began."""
+        from acp_adapter.model_catalog import profile_default
+
+        if profile_default() is None:
+            raise ModelRejected("This profile has no model.default configured")
+        current_provider = (getattr(state.agent, "provider_route", None)
+                            or getattr(state.agent, "provider", None))
+        current_model = str(state.model or "")
+        self._rebuild_agent(state)
+        target_provider, new_model, _on_fallback = self._session_route(state)
+        return self._record_switch(state, current_provider, current_model, target_provider, new_model)
+
+    def _rebuild_agent(
+        self, state: SessionState, *, new_model: str | None = None, target_provider: str | None = None, **endpoint: Any
+    ) -> None:
+        """Replace the session agent. ``new_model``, ``target_provider`` and ``endpoint`` override what
+        ``_make_agent`` reads from the profile config."""
         # ACP-provided MCP servers live only on the running agent's toolsets (``_register_session_mcp_servers``);
         # a rebuild that re-derived them from config would silently drop every session MCP tool (#42719).
         agent = self.session_manager._make_agent(
@@ -401,8 +464,14 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
         )
         # Assign only after the rebuild succeeded so a failed switch leaves the session on its
         # working model instead of a model/agent mismatch that persists via save_session.
-        state.agent, state.model = agent, new_model
+        state.agent, state.model = agent, new_model or str(getattr(agent, "model", "") or "")
         self.session_manager.save_session(state.session_id)
+
+    @staticmethod
+    def _record_switch(
+        state: SessionState, current_provider: str | None, current_model: str, target_provider: str, new_model: str
+    ) -> tuple[str | None, str, str]:
+        """Record the switch in shared metrics and return ``_switch_model``'s result."""
         from hermes_cli.observability.shared_metrics_events import record_model_switch
 
         record_model_switch(
@@ -480,8 +549,10 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
         try:
             from agent.runtime_cwd import set_session_cwd
             from tools.mcp.manager import register_mcp_servers
+            from tools.mcp.schema import apply_acp_mcp_tool_filters
 
             configs = {s.name: _mcp_server_config(s) for s in mcp_servers}
+            apply_acp_mcp_tool_filters(configs)
 
             def _register_pinned() -> None:
                 # new_session/load_session run outside the per-turn cwd pin; the session's logical cwd is
@@ -848,6 +919,10 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
                 return lambda: reset_edit_approval_requester(token)
 
             _bind_guarded(stack, "session context", _session_context)
+            # No background completion notice can reach this client; terminal results say so.
+            from tools.terminal_tool_background import mark_acp_turn
+
+            _bind_guarded(stack, "turn marker", mark_acp_turn)
             if approval_cb:
                 _bind_guarded(stack, "approval callback", _approval)
             if edit_approval_requester:
@@ -863,14 +938,20 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
                     loop.call_soon_threadsafe(asyncio.create_task, self._send_session_info_update(session_id))
 
             agent._on_session_title = _notify_title_update
+            from hermes_cli.config_effective import load_user_config_effective
+            from hermes_cli.fallback_config import get_fallback_chain
+            from gateway.run_config_loaders import GatewayConfigLoadersMixin
+
             try:
-                return agent.run_conversation(
-                    user_message=user_content, conversation_history=state.history, task_id=session_id,
-                    persist_user_message=user_text or "[Image attachment]",
-                )
-            except Exception as e:
-                logger.exception("Agent error in session %s", session_id)
-                return {"final_response": f"Error: {e}", "messages": state.history}
+                chain = get_fallback_chain(load_user_config_effective(fail_closed=True))
+                GatewayConfigLoadersMixin._apply_fallback_chain_to_agent(agent, chain)
+            except Exception:
+                logger.warning("ACP fallback refresh failed; keeping the last known-good chain", exc_info=True)
+            # A raise here fails the turn in ``prompt`` as a JSON-RPC error.
+            return agent.run_conversation(
+                user_message=user_content, conversation_history=state.history, task_id=session_id,
+                persist_user_message=user_text or "[Image attachment]",
+            )
 
     async def prompt(self, prompt: list[PromptBlock], session_id: str, **kwargs: Any) -> PromptResponse:
         """Run Hermes on the user's prompt and stream events back to the editor."""
@@ -927,6 +1008,7 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
                     loop=loop, approval_cb=cbs.approval_cb, edit_approval_requester=cbs.edit_approval_requester,
                 )
             finally:
+                cbs.turn_ended.set()
                 # Still on the executor thread: ``_send_update`` blocks on the loop, so flushing
                 # here (not after ``run_in_executor``) lands the update before the response.
                 self._flush_turn_tool_calls(cbs, session_id, conn, loop)
@@ -938,12 +1020,21 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
             # Fresh context copy: concurrent sessions on the shared executor must not share ContextVars.
             ctx = contextvars.copy_context()
             result = await loop.run_in_executor(_executor, ctx.run, _run_agent)
-        except Exception:
-            logger.exception("Executor error for session %s", session_id)
+        except Exception as exc:
+            cancelled = bool(state.cancel_event and state.cancel_event.is_set())
             with state.runtime_lock:
                 state.is_running = False
                 state.current_prompt_text = ""
-            return PromptResponse(stop_reason="end_turn")
+            # After this response, never inside it: a queued prompt must not run a whole turn
+            # before the client learns this one failed.
+            self._schedule_soon(lambda: self._drain_queued_prompts(state, session_id, conn))
+            if cancelled:
+                logger.info("Cancelled turn on session %s ended with %s", session_id, type(exc).__name__)
+                return PromptResponse(stop_reason="cancelled")
+            # A plain end_turn here reads as success, and T3 Code shows a bare "Provider turn
+            # failed." for transport errors; a RequestError carries the cause to the client.
+            logger.exception("Turn failed for session %s", session_id)
+            raise _turn_failure_error(exc) from exc
 
         return await self._finish_turn(state, session_id, conn, result, pre_turn_hermes_id, cbs.streamed)
 
@@ -991,12 +1082,14 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
             cbs.stream_delta_cb = stream_delta_cb
             # Closes the synthetic permission-request bubble once the user has answered.
             send_update = lambda update: _send_update(conn, session_id, loop, update)
-            cbs.approval_cb = make_approval_callback(conn.request_permission, loop, session_id, send_update=send_update)
+            request_permission = make_turn_scoped_request_permission(
+                conn.request_permission, lambda: not cbs.turn_ended.is_set())
+            cbs.approval_cb = make_approval_callback(request_permission, loop, session_id, send_update=send_update)
             try:
                 from acp_adapter.edit_approval import make_acp_edit_approval_requester
 
                 cbs.edit_approval_requester = make_acp_edit_approval_requester(
-                    conn.request_permission, loop, session_id, auto_approve_getter=policy_getter,
+                    request_permission, loop, session_id, auto_approve_getter=policy_getter,
                     send_update=send_update,
                 )
             except Exception:
@@ -1075,6 +1168,38 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
                     state.message_ids.close()
                 await conn.session_update(session_id, update)
 
+            progress_line = result.get("progress_line_final")
+            if progress_line is not None and conn and not interrupted:
+                prompts = "prompt" if progress_line == 1 else "prompts"
+                update = acp.update_agent_message_text(
+                    f"\n\n⚠️ Turn ended on a progress line, not a final answer, after {progress_line} "
+                    f"continuation {prompts}; the deliverable may be missing."
+                )
+                if state.message_ids is not None:
+                    update.message_id = state.message_ids.last() or state.message_ids.current()
+                await conn.session_update(session_id, update)
+
+            # A turn the profile's output cap ended (``agent.max_output_tokens``) says so in the reply:
+            # streamed text that stops mid-sentence otherwise looks complete. stop_reason carries it too.
+            output_cap = result.get("output_cap_hit")
+            if output_cap and conn and not interrupted:
+                update = acp.update_agent_message_text(
+                    f"\n\n⚠️ Reply stopped: it was cut off twice this turn (output cap {output_cap:,} tokens)."
+                )
+                if state.message_ids is not None:
+                    update.message_id = state.message_ids.last() or state.message_ids.current()
+                await conn.session_update(session_id, update)
+            # Background jobs still running die with the T3 session's scope; the reply says so.
+            if not interrupted:
+                from agent.turn_owned_jobs import owned_jobs_notice
+
+                jobs_notice = await asyncio.to_thread(owned_jobs_notice, state.agent, session_id)
+                if jobs_notice and conn:
+                    update = acp.update_agent_message_text(jobs_notice)
+                    if state.message_ids is not None:
+                        update.message_id = state.message_ids.last() or state.message_ids.current()
+                    await conn.session_update(session_id, update)
+
         finally:
             # Go idle before draining so recursive prompt() calls can acquire the session.
             with state.runtime_lock:
@@ -1103,23 +1228,42 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
                 cached_read_tokens=result.get("cache_read_tokens"),
             )
         await self._send_usage_update(state)
-        return PromptResponse(stop_reason="cancelled" if cancelled else "end_turn", usage=usage)
+        stop_reason = "cancelled" if cancelled else "max_tokens" if result.get("output_cap_hit") else "end_turn"
+        return PromptResponse(stop_reason=stop_reason, usage=usage)
 
     async def _drain_queued_prompts(self, state: SessionState, session_id: str, conn: Any) -> None:
         """Run queued prompts while the session is idle. Reached from ``_finish_turn`` and
-        from the slash path after a state-mutating command releases ``command_op``."""
-        while True:
+        from the slash path after a state-mutating command releases ``command_op``.
+
+        Single owner per session: a call that finds a drainer active returns, and the owner
+        keeps popping, so queued prompts run once each and in order — including the drains a
+        queued turn's own ``_finish_turn`` or failure path starts while the owner awaits it."""
+        with state.runtime_lock:
+            if getattr(state, "draining", False):
+                return
+            state.draining = True
+        try:
+            while True:
+                with state.runtime_lock:
+                    if state.is_running or state.command_op or not state.queued_prompts:
+                        return
+                    next_prompt = state.queued_prompts.pop(0)
+                if conn:
+                    await conn.session_update(session_id, acp.update_user_message_text(next_prompt))
+                blocks = [TextContentBlock(type="text", text=str(next_prompt))]
+                try:
+                    if isinstance(next_prompt, _LiteralPrompt):
+                        await self._run_prompt(blocks, session_id, literal=True)
+                    else:
+                        await self.prompt(prompt=blocks, session_id=session_id)
+                except acp.RequestError as exc:
+                    # A queued prompt has no JSON-RPC request of its own to fail: show its error in
+                    # the stream rather than failing the turn that drained it.
+                    if conn:
+                        await conn.session_update(session_id, acp.update_agent_message_text(str(exc)))
+        finally:
             with state.runtime_lock:
-                if state.is_running or state.command_op or not state.queued_prompts:
-                    return
-                next_prompt = state.queued_prompts.pop(0)
-            if conn:
-                await conn.session_update(session_id, acp.update_user_message_text(next_prompt))
-            blocks = [TextContentBlock(type="text", text=str(next_prompt))]
-            if isinstance(next_prompt, _LiteralPrompt):
-                await self._run_prompt(blocks, session_id, literal=True)
-            else:
-                await self.prompt(prompt=blocks, session_id=session_id)
+                state.draining = False
 
     # ---- Session settings (ACP protocol methods) -----------------------------
 

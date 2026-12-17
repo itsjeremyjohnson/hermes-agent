@@ -321,6 +321,9 @@ class MessageCompletePayload(Payload):
     #: ``text`` is a response this turn already delivered (streamed and/or sealed) — it adds no text.
     response_reused: bool | None = None
     response_transformed: bool | None = None
+    progress_line_final: int | None = None
+    output_cap_hit: int | None = None
+    owned_jobs_notice: str | None = None
     billing: BillingBlock | None = None
     failure_reason: str | None = None
     rendered: str | None = None

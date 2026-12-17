@@ -128,19 +128,28 @@ async def session_config_options(client, session_id, models, info, mode_id):
 
 
 def model_state(info: dict) -> SessionModelState | None:
-    """The picker for ``session.info`` from shared inventory, with a current-model fallback. Blocking."""
+    """The picker for ``session.info`` from shared inventory, with a current-model fallback.
+    The profile's configured model leads as ``default``, current while the session runs that
+    provider and model and no fallback is active. Blocking."""
     from acp_adapter.auth import detect_provider
-    from acp_adapter.model_catalog import build_model_state, fallback_model_state
+    from acp_adapter.model_catalog import (
+        build_model_state, fallback_model_state, profile_default, runs_profile_default, with_profile_default,
+    )
     model = str(info.get("model") or "").strip()
-    provider = info.get("provider") or detect_provider() or "openrouter"
+    provider = str(info.get("provider") or "").strip() or detect_provider() or "openrouter"
+    base_url = str(info.get("base_url") or "")
+    picker = None
     try:
-        picker = build_model_state(model, provider, "")
-        if picker is not None:
-            return picker
+        picker = build_model_state(model, provider, base_url)
     except Exception:
         # Boundary: a broken inventory must not fail session/new; the current model still shows.
         logger.debug("Could not build ACP model state", exc_info=True)
-    return fallback_model_state(model, provider)
+    if picker is None:
+        picker = fallback_model_state(model, provider)
+    configured = profile_default()
+    on_fallback = info.get("fallback_activated") is True or info.get("_fallback_activated") is True
+    on_default = not on_fallback and configured is not None and runs_profile_default(configured, provider, model)
+    return with_profile_default(picker, configured, on_default=on_default)
 
 
 def provenance_meta(home: Path, acp_session_id: str, session_id: str) -> dict | None:

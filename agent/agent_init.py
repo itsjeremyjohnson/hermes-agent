@@ -40,7 +40,9 @@ from agent.agent_init_compression_notice import _emit_compression_summary
 from agent.primary_runtime_snapshot import _snapshot_primary_runtime
 from agent.process_bootstrap import _install_safe_stdio
 from agent.subdirectory_hints import SubdirectoryHintTracker
-from agent.agent_init_memory_provider import _memory_provider_init_kwargs, resolve_memory_provider
+from agent.agent_init_memory_provider import (
+    _memory_provider_init_kwargs, memory_provider_excluded_context, resolve_memory_provider,
+)
 from agent.agent_init_session import _publish_session_id, stand_in_interface
 from agent.think_scrubber import StreamingThinkScrubber
 from agent.tool_guardrails import (
@@ -1167,17 +1169,24 @@ def _init_memory(agent, _agent_cfg, skip_memory, platform, memory_manager=None):
         try:
             _mem_provider_name = mem_config.get("provider", "") if mem_config else ""
             if not is_core_memory_provider(_mem_provider_name):
-                from agent.memory_manager import MemoryManager as _MemoryManager
-                agent._memory_manager = _MemoryManager()
-                _mp = resolve_memory_provider(_mem_provider_name, say=agent._emit_startup_warning, agent=agent)
-                if _mp is not None:
-                    agent._memory_manager.add_provider(_mp)
-                if agent._memory_manager.providers and agent._memory_manager.initialize_for_agent(
-                        say=agent._emit_startup_warning, **_memory_provider_init_kwargs(agent, platform)):
-                    _ra().logger.info("Memory provider '%s' activated", _mem_provider_name)
+                _excluded_ctx = memory_provider_excluded_context(agent, _agent_cfg, _mem_provider_name, platform)
+                if _excluded_ctx is not None:
+                    _ra().logger.info(
+                        "Memory provider '%s' skipped for excluded context '%s'",
+                        _mem_provider_name, _excluded_ctx,
+                    )
                 else:
-                    _ra().logger.debug("Memory provider '%s' not found or not available", _mem_provider_name)
-                    agent._memory_manager = None
+                    from agent.memory_manager import MemoryManager as _MemoryManager
+                    agent._memory_manager = _MemoryManager()
+                    _mp = resolve_memory_provider(_mem_provider_name, say=agent._emit_startup_warning, agent=agent)
+                    if _mp is not None:
+                        agent._memory_manager.add_provider(_mp)
+                    if agent._memory_manager.providers and agent._memory_manager.initialize_for_agent(
+                            say=agent._emit_startup_warning, **_memory_provider_init_kwargs(agent, platform)):
+                        _ra().logger.info("Memory provider '%s' activated", _mem_provider_name)
+                    else:
+                        _ra().logger.debug("Memory provider '%s' not found or not available", _mem_provider_name)
+                        agent._memory_manager = None
         except Exception as _mpe:
             _ra().logger.warning("Memory provider plugin init failed: %s", _mpe)
             agent._memory_manager = None
@@ -1235,6 +1244,8 @@ def _apply_agent_section(agent, _agent_cfg):
         with suppress(Exception):
             from agent.environment_probe import warm_environment_probe_async
             warm_environment_probe_async()
+
+    agent._bot_mode_manager = _agent_section.get("bot_mode_manager", False) is True
 
     # "Bot Chat" gate hint for hosts that defer the DB title write past the first prompt build.
     agent._session_title_hint = None

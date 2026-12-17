@@ -39,6 +39,7 @@ def _resolve_provider_key(env_var: str, provider_id: str) -> str:
 from speech.command_provider import (
     BUILTIN_TTS_PROVIDERS, _configured_command_tts_output_path, _generate_command_tts,
     _get_command_tts_output_format, _is_command_tts_voice_compatible, _resolve_command_provider_config)
+from tools.arg_coercion import ToolArgError, numeric_arg
 from tools.tool_backend_helpers import NOUS_MANAGED_PROVIDER
 from utils import is_truthy_value
 from speech.synthesis.delivery import (
@@ -511,6 +512,10 @@ def text_to_speech_tool(
         return _find_voices(find_voices)
     if not text or not text.strip():
         return tool_error("Text is required", success=False)
+    try:  # "fast" raised ValueError at float() in _apply_call_overrides
+        speed = numeric_arg(speed, "speed", integer=False)
+    except ToolArgError as exc:
+        return tool_error(str(exc), success=False)
     try:  # shared cleaner: markdown, emoji, think blocks, verifier footer, units, newlines
         from speech.synthesis.text_normalize import prepare_spoken_text
         text = prepare_spoken_text(text, max_chars=None)

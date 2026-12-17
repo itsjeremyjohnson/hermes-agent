@@ -25,6 +25,7 @@ from hermes_cli._subprocess_compat import windows_hide_flags
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
+from tools.arg_coercion import ToolArgError, numeric_arg
 from hermes_cli.config import get_hermes_home
 from agent.redaction.exact_stream import ExactValueStreamScrubber
 
@@ -773,7 +774,9 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
     def spawn_local(
         self, command: str, cwd: str | None = None, task_id: str = "", session_key: str = "",
         env_vars: dict | None = None, use_pty: bool = False, owner_task_id: str = "",
-        persist_on_release: bool = False, restore_login_path: bool = False) -> ProcessSession:
+        persist_on_release: bool = False, restore_login_path: bool = False,
+        private_output: bool = False,
+    ) -> ProcessSession:
         """Spawn a background process locally (TERMINAL_ENV=local; other backends: spawn_via_env()).
         ``use_pty`` asks ptyprocess/pywinpty for a pseudo-terminal; on failure: pipe + ``pty_fallback``.
         ``persist_on_release``: no agent kill sweeps (#41225); ``restore_login_path``: re-add reset PATH dirs (#56634)."""
@@ -786,7 +789,9 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                                     persist_on_release=persist_on_release)
         pty_scope_attempted = False
         # A worker's pipe or PTY dies with the worker (the child's next write is SIGPIPE): write to a log.
-        log = worker_output_log(session.id)
+        # A reply-record runner persists its own redacted outcome. The still-live sender
+        # receives vault-sensitive output over its private pipe, never through a worker log.
+        log = None if private_output else worker_output_log(session.id)
         if use_pty and log is None:
             try:
                 return self._spawn_local_pty(session, safe_command, env_vars)
@@ -1323,11 +1328,13 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         if self._completions_restored or hosted_scope() is not None:  # hosted: not its ledger, and the setter refuses
             return 0
         self._completions_restored = True
-        from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+        from hermes_constants import get_hermes_home, reset_hermes_home_override, set_hermes_home_override
         token = set_hermes_home_override(None)
         try:
             from agent.subagents.background import restore_undelivered_completions
-            return restore_undelivered_completions(self.completion_queue)
+            from hermes_cli.config_effective import profile_env_scope
+            with profile_env_scope(get_hermes_home()):
+                return restore_undelivered_completions(self.completion_queue)
         except Exception as exc:
             logger.warning("Could not restore async delegation completions: %s", exc)
             return 0
@@ -1428,6 +1435,22 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         # Another agent's process neither matches nor makes a prefix ambiguous.
         matches = {sid: s for sid, s in matches.items() if sandbox_visible(s.sandbox_key)}
         return next(iter(matches.values())) if len(matches) == 1 else None
+
+    def pending_owned_completions(self, owns_event) -> bool:
+        """Refresh notified children and report whether any owned completion is still being published."""
+        with self._lock:
+            pending = [
+                session for store in (self._running, self._finished) for session in store.values()
+                if session.notify_on_complete and not session._completion_event.is_set()
+            ]
+        owned = False
+        for session in pending:
+            if owns_event({"type": "completion", "session_id": session.id, "session_key": session.session_key}):
+                with suppress(Exception):
+                    self._reconcile_local_exit(session)
+                    self._refresh_detached_session(session)
+                owned |= not session._completion_event.is_set()
+        return owned
 
     def _reconcile_local_exit(self, session: ProcessSession) -> None:
         """Reconcile ``session.exited`` against the real child state.
@@ -1537,6 +1560,11 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         """Read the full output log with optional pagination by lines."""
         from utils.text import strip_ansi
 
+        try:
+            offset, limit = numeric_arg(offset, "offset", unit="lines"), numeric_arg(limit, "limit", unit="lines")
+        except ToolArgError as exc:
+            return {"status": "error", "error": str(exc)}
+        limit = 200 if limit is None else limit
         session = self.get(session_id)
         if session is None:
             return _not_found(session_id)
@@ -1572,9 +1600,11 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
 
         max_timeout = max_wait_timeout()
         # The schema says minimum=1 but not every caller enforces it; timeout=0 is
-        # falsy and would silently fall through to the default wait.
-        if timeout is not None and timeout <= 0:
-            return {"status": "error", "error": f"timeout must be positive (got {timeout})"}
+        # falsy and would silently fall through to the default wait, and "30s" raised TypeError.
+        try:
+            timeout = numeric_arg(timeout, "timeout", positive=True, unit="seconds")
+        except ToolArgError as exc:
+            return {"status": "error", "error": str(exc)}
         timeout_note = None
         effective_timeout = timeout or max_timeout
         if timeout and timeout > max_timeout:

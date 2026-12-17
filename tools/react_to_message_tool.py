@@ -9,6 +9,7 @@ import json
 
 from gateway.session_context import get_session_env
 from tools import desktop_ui
+from tools.arg_coercion import ToolArgError, numeric_arg
 from tools.registry import registry, tool_error
 
 
@@ -28,6 +29,11 @@ def _reaction_dict(reaction) -> dict:
 
 def react_to_message_tool(emoji: str, message_row_id=None, messages_back=None) -> str:
     """Attach (or with an empty ``emoji`` retract) the agent's reaction."""
+    try:  # "2x" raised ValueError at int() below, logged as a dispatch traceback
+        message_row_id = numeric_arg(message_row_id, "message_row_id")
+        messages_back = numeric_arg(messages_back, "messages_back")
+    except ToolArgError as exc:
+        return tool_error(str(exc))
     emoji = (emoji or "").strip()
     # Routing keys identify a channel; message rows belong to the live durable session.
     session_key = get_session_env("HERMES_SESSION_ID", "") or get_session_env("HERMES_SESSION_KEY", "")

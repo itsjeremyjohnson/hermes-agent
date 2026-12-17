@@ -21,7 +21,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -262,10 +261,12 @@ def _try_relay_delivery(root: Path, raw_target: str, content: str, me: str, *,
         return None
 
 
-def _dm_dir() -> Path:
+def _dm_dir(*, create: bool = True) -> Path | None:
     uid_getter = getattr(os, "getuid", None)
     uid = uid_getter() if callable(uid_getter) else None
     path = Path(tempfile.gettempdir()) / (f"{_DM_DIR_NAME}-{uid}" if uid is not None else _DM_DIR_NAME)
+    if not create and not os.path.lexists(path):
+        return None
     path.mkdir(mode=0o700, exist_ok=True)
     # Shared POSIX temp roots need a per-user directory. Fail closed if an
     # attacker pre-created the expected path or replaced it with a symlink.
@@ -285,17 +286,21 @@ def cleanup_bot_dm_cache(max_age_hours: float = _DM_STALE_SECONDS / 3600, *, now
     legacy temp-root locations from versions predating the dedicated directory are swept too."""
     temp_root = Path(tempfile.gettempdir())
     locations = [(temp_root, "hermes-dm-*.txt"), (temp_root, "hermes-relay-dm-*.txt")]
+    dm_dir = None
     with contextlib.suppress(OSError):
         dm_dir = _dm_dir()
-        locations.append((dm_dir, "*.txt"))
-        # Live-delivery intents (``<dm file>.live.json``, message plaintext included) outlive
-        # their runner on purpose — a retry replays the same delivery id from them — so the
-        # orphans of runners that never settled are swept here too.
-        locations.append((dm_dir, "*.live.json"))
-        locations.append((dm_dir, "fanout-*.json"))
+        # Live intents can be replayed under the same id. Only stale ones are swept.
+        locations.extend((dm_dir, pattern) for pattern in ("*.txt", "*.live.json", "fanout-*.json"))
     from utils import unlink_files_older_than
 
-    return sum(unlink_files_older_than(d, pattern, max_age_hours * 3600, now=now) for d, pattern in locations)
+    removed = sum(unlink_files_older_than(d, pattern, max_age_hours * 3600, now=now) for d, pattern in locations)
+    if dm_dir is not None:
+        with contextlib.suppress(OSError):
+            from tools.bot_mode_dm_reply import sweep
+
+            cutoff = (time.time() if now is None else now) - max_age_hours * 3600
+            removed += sweep(dm_dir, cutoff)
+    return removed
 
 
 def _unlink_dm_file(path: str) -> None:
@@ -680,16 +685,15 @@ def _start_delivery(argv: list[str], content: str, label: str, *, stdin_file: bo
             notification = json.loads(_spawn_delivery(command, label, delivery_id=record["delivery_id"],
                                                       task_id=task_id, agent=agent, wake=wake))
             result = dict(status=record["status"], delivery_id=record["delivery_id"], to=label,
-                          detail="Durably queued for the live Bot Chat owner. Do NOT wait or resend; finish your turn.")
+                          detail="Durably queued for the live Bot Chat owner. Do NOT resend.")
             if notification.get("error"):
                 result["notification_error"] = notification["error"]
+                result["detail"] += " The reply waiter failed, so this delivery will not wake you."
             elif notification.get("process_id"):
                 result["process_id"] = notification["process_id"]
                 result["reply_delivery"] = notification.get("reply_delivery", "notification")
-                if result["reply_delivery"] == "poll":
-                    # Same runner, same stdout-borne reply (#101142): a non-push sender must get
-                    # the poll instruction here too, not 'finish your turn'.
-                    result["detail"] = f"Durably queued for the live Bot Chat owner. Do NOT resend. {notification['detail']}"
+                # The waiter owns both manager dispatch guidance and the non-push poll instruction.
+                result["detail"] += " " + notification["detail"]
             return json.dumps(_with_target_state(result, record, label))
     try:
         command = _delivery_command(argv, dm_file, stdin_file=stdin_file, profile_home=profile_home, author=author)
@@ -719,6 +723,18 @@ def _with_target_state(result: dict, record: dict, label: str) -> dict:
     return result
 
 
+def _needs_reply_record() -> bool:
+    """Only poll-only runners need a fallback to the sender's transcript."""
+    from agent.delegation_context import is_delegated_child_context
+    from gateway.session_context import async_delivery_supported
+    from terminal_backends.hosted_scope import hosted_scope
+    from tools.terminal_tool_background import in_acp_turn
+
+    # Match the terminal's notification decision before choosing the command and its lifetime.
+    return (not async_delivery_supported() or in_acp_turn() or hosted_scope() is not None
+            or is_delegated_child_context())
+
+
 def _spawn_delivery(command: str, label: str, *, dm_file: Optional[str] = None, delivery_id: Optional[str] = None,
                     task_id: Optional[str], agent: Any, wake: Any = "notify",
                     completion_chars: int = REPLY_COMPLETION_CHARS) -> str:
@@ -733,12 +749,26 @@ def _spawn_delivery(command: str, label: str, *, dm_file: Optional[str] = None, 
         wake.append(dict(command=command, label=label, dm_file=dm_file, delivery_id=delivery_id))
         return json.dumps({"status": "queued", "delivery_id": delivery_id, "to": label})
     transferred = False
+    reply_record = None
+    durable = False
     try:
+        from tools.bot_mode_dm_reply import arm, discard, new_record_path, settle_when_done
         from tools.terminal_tool import terminal_tool
+
+        persistence = getattr(agent, "persistence", None)
+        session_id = getattr(agent, "session_id", None)
+        if wake != "none" and persistence is not None and session_id and _needs_reply_record():
+            db_path = Path(persistence.scope.profile_dir) / "state.db"
+            reply_record = new_record_path(_dm_dir())
+            prefix = [sys.executable, runner_script(), "--reply-record", reply_record]
+            if sys.platform == "win32":
+                prefix = [part.replace("\\", "/") for part in prefix]
+            command = shlex.join(prefix) + " " + command
 
         from hermes_cli._startup_fast import project_root_str
         raw = terminal_tool(command, background=True, notify_on_complete=wake != "none", task_id=task_id,
                             workdir=project_root_str(), _host_local=True,
+                            **({"persist_on_release": True, "_private_background_output": True} if reply_record else {}),
                             _completion_output_chars=completion_chars)
         try:
             parsed = json.loads(raw)
@@ -770,13 +800,25 @@ def _spawn_delivery(command: str, label: str, *, dm_file: Optional[str] = None, 
                       f"session_id='{proc_id}') — its output is the reply (relay it, attributed to that "
                       "agent) or the delivery failure (report it; the message was NOT delivered); "
                       "if wait returns status=timeout, call wait again until the process exits.")
-            if _persist_reply_when_done(proc_id, agent):
+            if reply_record:
+                from terminal_backends.process_registry import process_registry
+
+                proc = process_registry.get(proc_id)
+                try:
+                    durable = arm(reply_record, proc, db_path=str(db_path), session_id=session_id, label=label)
+                    if durable:
+                        settle_when_done(reply_record, proc)
+                except Exception:
+                    logger.warning("message_agent: reply handoff could not be armed for %s", proc_id, exc_info=True)
+            if durable:
                 detail += (" Its outcome is also saved into this session's transcript as a delivery row "
                            "when the process exits, so it survives even if the turn ends first.")
         else:
             detail = (f"Message queued for {label}: this acknowledges the hand-off to a "
-                      "background delivery process, not a delivery receipt — do NOT wait or poll. "
-                      "Finish your turn now; that process's completion notification carries the "
+                      "background delivery process, not a delivery receipt — do NOT wait or poll. " +
+                      ("Dispatch any remaining ready independent assignments before ending your turn; "
+                       if getattr(agent, "_bot_mode_manager", False) is True else "Finish your turn now; ") +
+                      "that process's completion notification carries the "
                       "delivery outcome — the reply (relay it then, attributed to that agent) or "
                       "the delivery failure (report it; the message was NOT delivered).")
         return json.dumps({
@@ -792,45 +834,10 @@ def _spawn_delivery(command: str, label: str, *, dm_file: Optional[str] = None, 
         logger.error("message_agent delivery spawn failed: %s", exc, exc_info=True)
         return _err(f"Delivery to {label} could not be started: {exc}")
     finally:
+        if reply_record and not durable:
+            discard(reply_record)
         if dm_file and not transferred:
             _unlink_dm_file(dm_file)
-
-
-def _persist_reply_when_done(proc_id: str, agent: Any) -> bool:
-    """#101142 durable leg. A non-push sender (api_server, one-shot runner) gets no completion
-    notification, so once the tracked runner exits its stdout — the recipient's reply or the
-    delivery failure — is appended to the sender's session transcript as a DELIVERY row
-    (``display_kind="process_complete"``, the shape push surfaces persist for the same
-    completion; mirrors gateway.wake.persist_delegation_delivery). A sender that already read
-    the outcome via process(action='wait'/'log') is not told twice. Returns False (nothing
-    armed) when the sender has no session transcript or the process is not tracked here."""
-    from persistence.conversation.messages import NewMessage
-    from terminal_backends.process_registry import process_registry
-
-    persistence, session_id = getattr(agent, "persistence", None), getattr(agent, "session_id", None)
-    proc = process_registry.get(proc_id)
-    if proc is None or not session_id or persistence is None:
-        return False
-
-    def _run() -> None:
-        from agent.completion_notices.rendering import (
-            format_process_notification, process_completion_display_text,
-        )
-
-        proc._completion_event.wait()
-        if process_registry.is_completion_consumed(proc_id):
-            return
-        evt = {"type": "completion", "session_id": proc_id, **process_registry._exit_snapshot(proc, "exited")}
-        try:
-            persistence.messages.append(session_id, NewMessage(
-                role="user", content=format_process_notification(evt), display_kind="process_complete",
-                display_metadata={"display_text": process_completion_display_text([evt])}))
-        except Exception as exc:
-            logger.warning("message_agent: could not persist the reply of %s into session %s: %s",
-                           proc_id, session_id, exc)
-
-    threading.Thread(target=_run, name=f"message-agent-reply-{proc_id}", daemon=True).start()
-    return True
 
 
 def _wait_reply_main(reply_path: str, label: str, budget_seconds: str) -> int:
@@ -866,6 +873,10 @@ def _wait_reply_main(reply_path: str, label: str, budget_seconds: str) -> int:
 def _delivery_main(args: list[str]) -> int:
     """Runner entry for the argv ``_delivery_command`` and ``bot_relay.waiter_command`` build.
     Malformed argv exits 2 without touching the DM file."""
+    if args[:1] == ["--reply-record"]:
+        from tools.bot_mode_dm_reply import run_and_settle
+
+        return run_and_settle(args[1], args[2:]) if len(args) > 2 else 2
     if args[:1] == ["--wait-reply"]:
         return _wait_reply_main(*args[1:]) if len(args) == 4 else 2
     if args[:1] == ["--fan-out"]:
@@ -898,6 +909,16 @@ def _delivery_main(args: list[str]) -> int:
         return 1
 
 
+def _boot_reply_record_lane() -> None:
+    """Select the sender's installed dependencies without a bootstrap relaunch."""
+    try:
+        from pm.environments import activate_dependencies
+
+        activate_dependencies(Path(__file__).resolve().parent.parent)
+    except (Exception, SystemExit) as exc:
+        print(f"message_agent reply-record dependency selection failed: {type(exc).__name__}", file=sys.stderr)
+
+
 if __name__ == "__main__":  # pragma: no cover - exercised as a background process
     # Spawned as a script with the sender's sys.executable, which under PM is the bare store
     # interpreter (dependencies are activated in-process, never inherited), so boot like every
@@ -910,6 +931,8 @@ if __name__ == "__main__":  # pragma: no cover - exercised as a background proce
     sys.path.insert(0, str(_script_dir.parent))
     # Only the delivery lane boots: the reply waiter is stdlib only and its stdout is the
     # sender's wake-up, and any other argv exits 2 before a Hermes import.
+    if sys.argv[1:2] == ["--reply-record"]:
+        _boot_reply_record_lane()
     if sys.argv[1:2] == ["--run-delivery"]:
         try:
             import hermes_bootstrap

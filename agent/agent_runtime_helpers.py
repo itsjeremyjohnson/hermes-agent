@@ -2066,12 +2066,19 @@ def invoke_tool(agent, function_name: str, function_args: dict, effective_task_i
     )
 
 
+def _registered_tool_name(name: str) -> bool:
+    """Whether ``name`` is a tool the registry knows, offered to this session or not."""
+    from tools.registry import registry
+    return name in registry.get_all_tool_names()
+
+
 def repair_tool_call(agent, tool_name: str) -> str | None:
     """Repair a mismatched tool name (case, separators, CamelCase, ``_tool`` suffixes twice so
-    ``TodoTool_tool`` reduces fully) before aborting. Returns the repaired name if in
-    valid_tool_names, else None. Only spellings of the SAME name are repaired; a merely
-    similar name is never run on the model's behalf (it can be a different, even opposite,
-    operation) -- ``_invalid_tool_name_error_content`` offers it as a "Did you mean" hint."""
+    ``TodoTool_tool`` reduces fully, then a proxy-alias word prefix) before aborting. Returns the
+    repaired name if in valid_tool_names, else None. Only spellings of the SAME name are repaired,
+    plus a proxy alias whose remainder is exactly a valid tool name; a merely similar name is never
+    run on the model's behalf (it can be a different, even opposite, operation) --
+    ``_invalid_tool_name_error_content`` offers it as a "Did you mean" hint."""
     if not tool_name:
         return None
     # VolcEngine api/plan leaks XML attribute fragments into tool_use.name (`terminal"
@@ -2113,6 +2120,15 @@ def repair_tool_call(agent, tool_name: str) -> str | None:
     for c in cands:
         if c and c in agent.valid_tool_names:
             return c
+    # A proxy can leave a short alias before a bare tool name. Only accept
+    # 3-8 lowercase letters, matched on the raw name because the proxy emits lowercase, and the rest must be
+    # exactly a valid tool. Shape, not BIP-39 membership: a verb prefix (``apply_patch``) and a prefix word
+    # that is itself a tool (``terminal_patch``) both repair to ``patch`` by the same exact-wrap rule.
+    # A registered tool this session withholds is never an alias: ``read_terminal`` must not run ``terminal``.
+    alias = None if tool_name.startswith("mcp__") else re.fullmatch(r"[a-z]{3,8}_(.+)", tool_name)
+    if alias and alias.group(1) in agent.valid_tool_names and not _registered_tool_name(tool_name):
+        logger.warning("Repaired proxy-alias tool name %r -> %r", tool_name, alias.group(1))
+        return alias.group(1)
     return None
 
 

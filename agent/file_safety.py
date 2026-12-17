@@ -520,6 +520,22 @@ _BLOCKED_PROJECT_ENV_BASENAMES: set[str] = {
     ".env", ".env.local", ".env.development", ".env.production", ".env.test", ".env.staging", ".envrc",
 }
 
+# Documented-shape templates: the only ``.env.<suffix>`` basenames left readable.
+_ENV_TEMPLATE_BASENAMES = frozenset({".env.example", ".env.sample", ".env.template", ".env.dist"})
+
+
+def is_secret_env_basename(name: str) -> bool:
+    """True for ``.env``, ``.envrc`` and any ``.env.<suffix>`` (``.env.passwords``,
+    ``.env.bak``, ...) except the documented-shape templates.
+
+    Case-insensitive by full Unicode case folding: ``.lower()`` keeps ``ſ``, which
+    APFS folds to ``s``, so ``.env.ſtaging`` opens ``.env.staging``.
+    """
+    folded = name.casefold()
+    if folded in _BLOCKED_PROJECT_ENV_BASENAMES:
+        return True
+    return folded.startswith(".env.") and folded not in _ENV_TEMPLATE_BASENAMES
+
 _DID_SUFFIX = (
     " (Defense-in-depth — not a security boundary; the terminal tool can still bypass.)"
 )
@@ -527,7 +543,7 @@ _DID_SUFFIX = (
 # Exact-file credential stores under HERMES_HOME / <root>. The agent never
 # needs these directly — provider tools consume them through internal channels.
 _CREDENTIAL_FILE_NAMES = (
-    "auth.json", "auth.json.corrupt", "auth.lock", ".anthropic_oauth.json", *HOME_ENV_FILES,
+    "auth.json", "auth.json.corrupt", "auth.lock", ".anthropic_oauth.json", *HOME_ENV_FILES, ".env.passwords",
     "webhook_subscriptions.json",
     os.path.join("auth", "google_oauth.json"), *SECRET_CACHE_STORES, PROXY_TOKEN_FILE,
     *GOOGLE_WORKSPACE_CREDENTIAL_FILES,
@@ -595,21 +611,26 @@ def is_project_env_basename(name: str) -> bool:
     exfil side can't drift from the read side. Case-insensitive basename match, by full Unicode case folding:
     ``.lower()`` keeps ``ſ``, which APFS folds to ``s``, so ``.env.ſtaging`` opens ``.env.staging``.
     """
-    return name.casefold() in _BLOCKED_PROJECT_ENV_BASENAMES
+    return is_secret_env_basename(name)
 
 
-def get_read_block_error(path: str) -> Optional[str]:
+def get_read_block_error(path: str, requested: Optional[str] = None) -> Optional[str]:
     """Return an error message when a read targets a denied Hermes path.
 
     Blocked: device/fd/proc files that hang reads or leak process state (``/dev/zero``,
     ``/proc/<pid>/environ``; the literal path and the one it resolves to), internal skill-hub
     caches (prompt-injection carriers), credential stores under HERMES_HOME, every profile home and
     the global root (exact files, plus anything under ``mcp-tokens/``, ``browser-profile/``,
-    ``vault/`` and ``webapp/``), and project-local ``.env`` files anywhere on disk (``.env.example`` is the documented-shape substitute).
+    ``vault/`` and ``webapp/``), and project-local ``.env`` files anywhere on disk
+    (``.env`` / ``.env.<suffix>``; ``.env.example`` and the other templates in
+    ``_ENV_TEMPLATE_BASENAMES`` are the documented-shape substitutes).
 
     Callers that resolve relative paths against a non-process cwd (e.g.
     ``TERMINAL_CWD``) MUST pass an absolute path: ``resolve()`` here anchors at
     the process cwd, so a relative ``"auth.json"`` would miss the denylist.
+    Callers that pre-resolve also pass the caller's ``requested`` path: the
+    ``.env`` basename check covers the requested name as well as the resolved
+    one, so a ``.env.passwords`` symlink to an ordinary name stays blocked.
     """
     # NT/device-namespace check runs on the RAW string, before resolve():
     # on Windows, resolving \??\UNC\host\share (or \\?\UNC\, GLOBALROOT)
@@ -649,7 +670,10 @@ def get_read_block_error(path: str) -> Optional[str]:
                     break
             if reason:
                 break
-        if reason is None and is_project_env_basename(resolved.name):
+        names = {resolved.name, Path(local).expanduser().name}
+        if requested:
+            names.add(Path(local_drive_spelling(requested)).expanduser().name)
+        if reason is None and any(is_secret_env_basename(n) for n in names):
             reason = (
                 "is a secret-bearing environment file and cannot be read to prevent credential "
                 "leakage. If you need to check the file structure, read .env.example instead." + _DID_SUFFIX

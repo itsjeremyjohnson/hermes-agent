@@ -162,7 +162,7 @@ def _purged_copy_error(browser_name: str, copy_dir: str, copied: int, live: int)
 def _launch(browser_name: str) -> tuple[Optional[str], Optional[str]]:
     from hermes_cli.browser_connect import chromium_executable, real_profile_copy_dir, snapshot_real_profile
     from browser.launcher import launch_chromium
-    from browser.session import ensure_screen_for_headed_chromium
+    from browser.session import build_browser_env, ensure_screen_for_headed_chromium
     real_binary = chromium_executable(browser_name)
     if real_binary is None:
         return None, f"{_RP}the real browser binary for '{browser_name}' could not be found. Reinstall it or turn the toggle off."
@@ -196,6 +196,7 @@ def _launch(browser_name: str) -> tuple[Optional[str], Optional[str]]:
     ensure_screen_for_headed_chromium()
     launched, err = launch_chromium(real_profile_key(), executable=real_binary,
                                     user_data_dir=copy_dir, ephemeral=False,
+                                    env=build_browser_env(preserve_dbus=True),
                                     extra_args=_REAL_PROFILE_EXTRA_FLAGS, timeout=30.0, sandbox_bypass=False,
                                     prepare=overlay, verify=jar_survived)
     if launched is None:

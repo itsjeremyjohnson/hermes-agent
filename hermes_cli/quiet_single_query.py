@@ -196,6 +196,8 @@ def continue_quiet_notify_completions(
     owns_event=None,
     max_rounds: int = _MAX_QUIET_NOTIFY_ROUNDS,
     linger_budget: float | None = None,
+    manager_review: bool = False,
+    current_session_id: Callable[[], str] | None = None,
 ) -> Any:
     """Linger for ``notify_on_complete`` work, then run owned completion texts as follow-up turns.
 
@@ -207,14 +209,25 @@ def continue_quiet_notify_completions(
     """
     from terminal_backends.process_registry import process_registry
     from agent.subagents.background import claim_event_delivery, complete_event_delivery
+    from tools.context import is_interrupted
 
     last: Any = None
     key = session_id or ""
     if linger_budget is None:
         linger_budget = quiet_notify_linger_seconds()
     deadline = time.monotonic() + max(float(linger_budget), 0.0)
-    for _ in range(max_rounds):
-        wait = process_registry.wait_for_pending_completions(None, timeout=max(deadline - time.monotonic(), 0.0))
+    rounds = 0
+    while manager_review or rounds < max_rounds:
+        if manager_review and is_interrupted():
+            raise KeyboardInterrupt
+        if current_session_id is not None:
+            key = current_session_id()
+        if manager_review:
+            pending = process_registry.pending_owned_completions(owns_event)
+            timed_out = pending and time.monotonic() >= deadline
+        else:
+            wait = process_registry.wait_for_pending_completions(None, timeout=max(deadline - time.monotonic(), 0.0))
+            timed_out = bool(wait.get("timed_out"))
         drained = []
         for event, text in process_registry.drain_notifications(session_key=key, owns_event=owns_event):
             # Durable async_delegation events carry a delivery ledger: without the
@@ -232,14 +245,23 @@ def continue_quiet_notify_completions(
         # async_delegation results. Keep everything that rendered.
         texts = [text for _event, text in drained if text]
         if texts:
-            follow = run_turn("\n\n".join(texts))
+            rounds += 1
+            with bind_quiet_session_key(key):
+                follow = run_turn("\n\n".join(texts))
+            if manager_review and isinstance(follow, dict) and follow.get("failed"):
+                return follow
             # Same admission rule as the interactive CLI turn: a wake made ONLY of automatic
             # diagnostics (early failure / watch notices) still runs, but under suppression its
             # reply never displaces the requested one-shot answer on stdout.
             if not _diagnostic_only_wake_muted([event for event, text in drained if text]):
                 last = follow
-        if wait.get("timed_out"):
+        if timed_out:
+            if manager_review:
+                return {"failed": True, "error": "Manager completion wait expired before worker review",
+                        "final_response": ""}
             break
         if not texts:
-            return last
+            if not manager_review or not pending:
+                return last
+            time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
     return last

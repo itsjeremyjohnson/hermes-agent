@@ -69,6 +69,23 @@ def _is_xai_entitlement_text(lower: str) -> bool:
     )
 
 
+def _redact_provider_value(value: Any) -> Any:
+    """Redact every string in a decoded provider payload, keys included.
+
+    A registered vault value matches exactly only in the renderings the redactor knows (Python's and
+    Go's JSON escapes, Python repr); decoded, it matches whatever encoder escaped it.
+    """
+    if isinstance(value, str):
+        return redact_sensitive_text(value)
+    if isinstance(value, dict):
+        return {_redact_provider_value(k): _redact_provider_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact_provider_value(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_redact_provider_value(item) for item in value)
+    return value
+
+
 def _http_prefix(error: Exception) -> str:
     status_code = getattr(error, "status_code", None)
     return f"HTTP {status_code}: " if status_code else ""
@@ -194,31 +211,39 @@ class ApiErrorSummaryMixin:
             return timeout_summary
 
         if is_provider_stream_parse_error(error):
-            return f"Malformed provider streaming response: {raw[:300]}"
+            return f"Malformed provider streaming response: {redact_sensitive_text(raw)[:300]}"
 
         prefix = _http_prefix(error)
         # Cloudflare / proxy HTML pages: grab the <title> (and Ray ID) for a clean summary
         if "<!DOCTYPE" in raw or "<html" in raw:
-            m = re.search(r"<title[^>]*>([^<]+)</title>", raw, re.IGNORECASE)
+            # Redact the whole page before extracting: stripping the title or Ray text first trims the
+            # boundary spaces of a registered vault value, which only an exact match scrubs.
+            page = redact_sensitive_text(raw)
+            m = re.search(r"<title[^>]*>([^<]+)</title>", page, re.IGNORECASE)
             title = m.group(1).strip() if m else "HTML error page (title not found)"
-            ray = re.search(r"Cloudflare Ray ID:\s*<strong[^>]*>([^<]+)</strong>", raw)
+            ray = re.search(r"Cloudflare Ray ID:\s*<strong[^>]*>([^<]+)</strong>", page)
             parts = [prefix[:-2]] if prefix else []
             parts.append(title)
             if ray:
                 parts.append(f"Ray {ray.group(1).strip()}")
-            return " — ".join(parts)
+            # Redact: the title and Ray text come from the provider/proxy page.
+            return redact_sensitive_text(" — ".join(parts))
 
         # GeminiAPIError already composes a clean one-liner with guidance; don't re-extract the raw body.
         if type(error).__name__ == "GeminiAPIError":
-            return redact_sensitive_text(raw[:1000])
+            return redact_sensitive_text(raw)[:1000]
 
-        # JSON body errors from OpenAI/Anthropic SDKs
+        # JSON body errors from OpenAI/Anthropic SDKs. Redact: a 401 body commonly echoes the
+        # rejected key ("Incorrect API key provided: sk-..."), and this text reaches ACP clients.
+        # Every branch redacts the complete provider text before it strips, extracts, serializes or
+        # truncates it: each of those can leave text that no credential pattern or exact vault value matches.
         body = getattr(error, "body", None)
         if isinstance(body, dict):
             msg = body.get("error", {}).get("message") if isinstance(body.get("error"), dict) else body.get("message")
             if msg:
-                msg = ApiErrorSummaryMixin._coerce_api_error_detail(msg)
-                return ApiErrorSummaryMixin._decorate_xai_entitlement_error(f"{prefix}{msg[:300]}")
+                msg = ApiErrorSummaryMixin._coerce_api_error_detail(_redact_provider_value(msg))
+                return ApiErrorSummaryMixin._decorate_xai_entitlement_error(
+                    f"{prefix}{redact_sensitive_text(msg)[:300]}")
 
         # SDK may leave body empty while httpx has the payload. Redact: the body is attacker-influenced
         # and may echo Authorization / x-api-key / request JSON.
@@ -228,24 +253,31 @@ class ApiErrorSummaryMixin:
         response = getattr(error, "response", None)
         if response is not None:
             try:
-                snippet = (getattr(response, "text", None) or "").strip()
+                # Redact before stripping: a registered vault value can start or end with a space.
+                snippet = getattr(response, "text", None) or ""
             except Exception:
                 snippet = ""
-            if snippet:
+            if isinstance(snippet, str) and snippet.strip():
                 try:
                     payload = json.loads(snippet)
-                except (json.JSONDecodeError, TypeError):
-                    payload = None
-                if isinstance(payload, dict):
-                    err = payload.get("error")
+                    redacted = _redact_provider_value(payload)
+                except (ValueError, TypeError, RecursionError):
+                    payload = redacted = None
+                # Redact the decoded strings too, whatever the JSON root: the vault redactor matches the
+                # escapes of Python's and Go's encoders, a decoded value matches whichever encoder wrote it.
+                if isinstance(redacted, dict):
+                    err = redacted.get("error")
                     if isinstance(err, dict) and err.get("message"):
-                        return redact_sensitive_text(f"{prefix}{str(err['message'])[:300]}")
-                    if payload.get("message"):
-                        return redact_sensitive_text(f"{prefix}{str(payload['message'])[:300]}")
-                return redact_sensitive_text(f"{prefix}{snippet[:300]}")
+                        return f"{prefix}{redact_sensitive_text(str(err['message']))[:300]}"
+                    if redacted.get("message"):
+                        return f"{prefix}{redact_sensitive_text(str(redacted['message']))[:300]}"
+                if redacted != payload:
+                    snippet = json.dumps(redacted, ensure_ascii=False)
+                return f"{prefix}{redact_sensitive_text(snippet).strip()[:300]}"
 
-        # Fallback: truncate the raw string but give more room than 200 chars
-        return ApiErrorSummaryMixin._decorate_xai_entitlement_error(f"{prefix}{raw[:500]}")
+        # Fallback: truncate the raw string but give more room than 200 chars. Redact: SDK errors
+        # stringify the provider body ("Error code: 401 - {'error': ...}").
+        return ApiErrorSummaryMixin._decorate_xai_entitlement_error(f"{prefix}{redact_sensitive_text(raw)[:500]}")
 
     def _mask_api_key_for_logs(self, key: Any) -> Optional[str]:
         # Azure Foundry Entra ID bearer providers are callables — never invoke them in log
@@ -265,7 +297,9 @@ class ApiErrorSummaryMixin:
         # HTML content is common with CloudFlare and gateway error pages
         if error_msg.strip().startswith('<!DOCTYPE html') or '<html' in error_msg:
             return "Service temporarily unavailable (HTML error page returned)"
-        cleaned = ' '.join(error_msg.split())
+        # Redact before truncating: callers pass str(provider_error), which can echo the key and
+        # reaches final_response, the session and ACP clients.
+        cleaned = ' '.join(redact_sensitive_text(error_msg).split())
         if len(cleaned) > 150:
             cleaned = cleaned[:150] + "..."
         return cleaned

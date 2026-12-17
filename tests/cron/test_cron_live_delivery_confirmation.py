@@ -346,10 +346,14 @@ class TestUnverifiedDeliveryIsRecordedOnTheJob:
         assert RECORDED_VERIFICATION == [("92e639af907f", [])]
 
 
-    def test_recorder_clears_a_stale_marker(self):
-        with patch("cron.jobs.update_job") as update_job:
-            sched_delivery._record_delivery_verification({"id": "j1", "last_delivery_unverified": ["slack:C1"]}, [])
-            update_job.assert_called_once_with("j1", {"last_delivery_unverified": None})
+    def test_recorder_clears_a_stale_marker(self, tmp_path, monkeypatch):
+        from cron import jobs
+
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        job = jobs.create_job("Check the report", "every 1h")
+        jobs.update_job(job["id"], {"last_delivery_unverified": ["slack:C1"]})
+        sched_delivery._deliver_result(jobs.get_job(job["id"]), "report")
+        assert jobs.get_job(job["id"])["last_delivery_unverified"] is None
 
 
 

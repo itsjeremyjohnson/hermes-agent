@@ -13,6 +13,7 @@ list, the platform's composite, plugin toolsets, MCP servers, ``agent.disabled_t
 from contextvars import ContextVar
 import logging
 import os
+import threading
 from typing import Dict, List, Any, Set, Optional, Tuple
 
 from hermes_cli.config import get_env_value
@@ -282,6 +283,45 @@ def _registry_generation() -> tuple[int, int]:
     return (id(reg), getattr(reg, "_generation", 0)) if reg is not None else (0, 0)
 
 
+# Bumped whenever a runtime toolset definition in TOOLSETS or a profile's ``custom_toolsets``
+# overlay is added, replaced or removed (``create_custom_toolset``, ``register_config_toolsets``).
+# Every cache derived from toolset definitions keys on it, so narrowing a custom toolset cannot
+# keep serving its old tools.
+_definitions_generation = 0
+
+# Profile-scoped ``custom_toolsets`` overlays keyed by canonical profile scope (``hermes_home_key()``),
+# so a multiplexed gateway never leaks one profile's custom toolsets into another. Each inner dict is
+# replaced atomically under ``_config_toolsets_lock`` so concurrent readers stay lock-free.
+_config_toolsets_lock = threading.Lock()
+_SCOPED_CONFIG_TOOLSETS: dict[str, dict[str, dict[str, Any]]] = {}
+
+
+def toolset_definitions_generation() -> int:
+    return _definitions_generation
+
+
+def _config_toolset_scope() -> str:
+    """Canonical profile scope key for config-defined ``custom_toolsets`` and memoization."""
+    scope = _registry_call("current_scope_key", None)
+    if scope:
+        return scope
+    try:
+        from hermes_constants import hermes_home_key
+        return hermes_home_key()
+    except Exception:
+        return ""
+
+
+def _current_config_toolsets() -> dict[str, dict[str, Any]]:
+    """Active profile's registered ``custom_toolsets`` definitions (read-only snapshot)."""
+    return _SCOPED_CONFIG_TOOLSETS.get(_config_toolset_scope()) or {}
+
+
+def config_toolset_names() -> set[str]:
+    """Toolset names declared under ``custom_toolsets`` for the active profile."""
+    return set(_current_config_toolsets())
+
+
 def _left_core_bundle(name: str, registry: Any) -> Optional[dict[str, Any]]:
     """Core's ``hermes-<platform>`` bundle for a platform that left core with tools (``hermes-feishu``: the core
     tools plus feishu_doc + feishu_drive), so a saved explicit selection keeps resolving. Only in a profile where
@@ -312,15 +352,15 @@ def get_toolset(name: str, *, include_registry: bool = True) -> Optional[dict[st
 
     include_registry=True merges plugin/overlay tools registered into this toolset
     and resolves registry-only (plugin/MCP) toolsets and aliases; False returns a
-    copy of the static TOOLSETS entry only, so platform reverse-mapping is
-    unaffected by registry additions.
+    copy of the static TOOLSETS / profile custom_toolsets entry only, so platform
+    reverse-mapping is unaffected by registry additions.
 
     Args: name (str): Name of the toolset include_registry (bool): When True (default), merge in tools that
     plugins/overlays registered into this toolset via the registry. Platform reverse-mapping in
     ``_get_platform_tools`` uses False so that a tool registered into a toolset but absent from a platform's
     static composite does not drop the whole toolset from inference. See issue #49622.
     """
-    toolset = TOOLSETS.get(name) or RETIRED_CORE_BUNDLES.get(name)
+    toolset = TOOLSETS.get(name) or RETIRED_CORE_BUNDLES.get(name) or _current_config_toolsets().get(name)
     if not include_registry:
         return {**toolset, "tools": list(toolset.get("tools", [])), "includes": list(toolset.get("includes", []))} if toolset else None
 
@@ -370,11 +410,11 @@ def bundle_non_core_tools(toolset_name: str) -> set[str]:
     return to_remove - core
 
 
-# Memo keyed on (name, include_registry, id(registry), registry generation, profile scope);
-# engages only at the public entry (visited is None). The scope is part of the key because a
-# multiplexed process resolves ``mcp-<server>`` per profile overlay: without it profile B got
-# profile A's tool names for a server B never connected (#106005).
-_resolve_toolset_memo: dict[tuple[str, bool, int, int, str], list[str]] = {}
+# Memo keyed on (name, include_registry, id(registry), registry generation, definitions generation,
+# profile scope); engages only at the public entry (visited is None). The scope is part of the key
+# because a multiplexed process resolves ``mcp-<server>`` and profile ``custom_toolsets`` per profile
+# overlay: without it profile B got profile A's tool names for a server B never connected (#106005).
+_resolve_toolset_memo: dict[tuple[str, bool, int, int, int, str], list[str]] = {}
 
 
 def _plugin_platform_bundle(name: str) -> list[str]:
@@ -415,7 +455,7 @@ def resolve_toolset(name: str, visited: set[str] | None = None, *, include_regis
     memo_key = None
     if external_call:
         if use_memo:
-            memo_key = (name, include_registry, *_registry_generation(), _registry_call("current_scope_key", ""))
+            memo_key = (name, include_registry, *_registry_generation(), _definitions_generation, _config_toolset_scope())
             cached = _resolve_toolset_memo.get(memo_key)
             if cached is not None:
                 return list(cached)
@@ -452,8 +492,9 @@ def resolve_toolset(name: str, visited: set[str] | None = None, *, include_regis
 
 
 def _get_plugin_toolset_names() -> set[str]:
-    """Registry toolset names absent from the static TOOLSETS dict."""
-    names = {n for n in _registry_call("get_registered_toolset_names", ()) if n not in TOOLSETS}
+    """Registry toolset names absent from static TOOLSETS and the active profile's custom toolsets."""
+    custom = _current_config_toolsets()
+    names = {n for n in _registry_call("get_registered_toolset_names", ()) if n not in TOOLSETS and n not in custom}
     overlay = _VIRTUAL_TOOLSET_OVERLAY.get()
     if overlay is not None and (ts_name := f"mcp-{overlay[1]}") not in TOOLSETS:
         names.add(ts_name)
@@ -470,9 +511,11 @@ def _get_registry_toolset_aliases() -> dict[str, str]:
 
 
 def _display_alias(ts_name: str, aliases: dict[str, str]) -> Optional[str]:
-    """First non-static, non-wildcard alias pointing at *ts_name*, or None."""
+    """First non-static, non-custom, non-wildcard alias pointing at *ts_name*, or None."""
+    custom = _current_config_toolsets()
     return next(
-        (a for a, canonical in aliases.items() if canonical == ts_name and a not in TOOLSETS and a not in {"all", "*"}),
+        (a for a, canonical in aliases.items()
+         if canonical == ts_name and a not in TOOLSETS and a not in custom and a not in {"all", "*"}),
         None,
     )
 
@@ -484,22 +527,22 @@ def _plugin_display_names() -> list[str]:
 
 
 def get_all_toolsets() -> dict[str, dict[str, Any]]:
-    """All toolset definitions: static plus plugin-registered."""
-    result = dict(TOOLSETS)
+    """All toolset definitions: static, active profile custom toolsets, plus plugin-registered."""
+    result = {**_current_config_toolsets(), **TOOLSETS}
     aliases = _get_registry_toolset_aliases()
     for display_name in _plugin_display_names():
         toolset = None if display_name in result else get_toolset(display_name)
         if toolset:
             result[display_name] = toolset
-    # Static names an MCP server also aliases show the merged view get_toolset() resolves.
-    for name in TOOLSETS.keys() & aliases.keys():
+    # Static / custom names an MCP server also aliases show the merged view get_toolset() resolves.
+    for name in result.keys() & aliases.keys():
         result[name] = get_toolset(name) or result[name]
     return result
 
 
 def get_toolset_names() -> list[str]:
-    """Sorted names of all toolsets (static + plugin), excluding aliases."""
-    return sorted(set(TOOLSETS.keys()) | set(_plugin_display_names()))
+    """Sorted names of all toolsets (static + profile custom + plugin), excluding aliases."""
+    return sorted(set(TOOLSETS.keys()) | set(_current_config_toolsets().keys()) | set(_plugin_display_names()))
 
 
 def session_platform_tool_drops(platform: Optional[str]) -> frozenset:
@@ -553,13 +596,95 @@ def agent_tool_surface(agent: Any, tools: list[dict[str, Any]]) -> list[dict[str
 
 def validate_toolset(name: str) -> bool:
     return (name in {"all", "*"} or name in TOOLSETS or name in RETIRED_CORE_BUNDLES
-            or name in _get_plugin_toolset_names() or name in _get_registry_toolset_aliases()
+            or name in _current_config_toolsets() or name in _get_plugin_toolset_names() or name in _get_registry_toolset_aliases()
             or (name.startswith("hermes-") and get_toolset(name) is not None))
 
 
 def create_custom_toolset(name: str, description: str, tools: list[str] | None = None, includes: list[str] | None = None) -> None:
     """Register a runtime toolset in TOOLSETS."""
-    TOOLSETS[name] = _ts(description, tools or [], includes or [])
+    global _definitions_generation
+    definition = _ts(description, tools or [], includes or [])
+    if TOOLSETS.get(name) != definition:
+        TOOLSETS[name] = definition
+        _definitions_generation += 1
+
+
+def declared_custom_toolsets(config: dict[str, Any], *, warn: bool = False) -> dict[str, list[Any]]:
+    """Read valid ``custom_toolsets`` declarations without registering them."""
+    declared = (config or {}).get("custom_toolsets")
+    if not isinstance(declared, dict):
+        return {}
+
+    accepted = {}
+    for raw_name, items in declared.items():
+        name = str(raw_name)
+        if name in TOOLSETS or name in RETIRED_CORE_BUNDLES:
+            if warn:
+                logger.warning("custom_toolsets.%s ignored: name belongs to a built-in toolset", name)
+        elif not isinstance(items, list):
+            if warn:
+                logger.warning("custom_toolsets.%s ignored: expected a list of tool or toolset names", name)
+        else:
+            accepted[name] = items
+    return accepted
+
+
+def register_config_toolsets(config: Optional[dict[str, Any]] = None) -> None:
+    """Register ``custom_toolsets`` from config.yaml as profile-scoped runtime toolsets (the active profile's when
+    ``config`` is None).
+
+    ``custom_toolsets: {name: [item, ...]}``: an item that names a toolset is included whole; any other item is a
+    tool name. A toolset is anything ``validate_toolset`` accepts (built-in, plugin, registered MCP toolset such as
+    ``mcp-<server>``, or a registry alias) or another custom toolset declared in the same config, whatever its
+    order. ``skills-readonly: [skills_list, skill_view]`` yields exactly those two tools. Built-in toolset names
+    are never shadowed. Definitions are stored per profile scope (``hermes_home_key()``) so profiles in a
+    multiplexed gateway never leak ``custom_toolsets`` across profiles. Idempotent: re-running with edited
+    active-profile config replaces its toolsets and drops ones no longer declared; an explicit ``config`` only
+    adds/updates. Items are classified on every call, so a reference to an MCP toolset resolves once that server
+    has registered.
+    """
+    global _definitions_generation
+    prune = config is None
+    if config is None:
+        from hermes_cli.config import load_config_readonly
+        config = load_config_readonly()
+    scope = _config_toolset_scope()
+    plugin_names = _get_plugin_toolset_names()
+    alias_names = set(_get_registry_toolset_aliases())
+
+    with _config_toolsets_lock:
+        old_map = _SCOPED_CONFIG_TOOLSETS.get(scope, {})
+        new_map: dict[str, dict[str, Any]] = {} if prune else dict(old_map)
+
+        valid_declared = declared_custom_toolsets(config, warn=True)
+        known_custom = set(new_map) | set(valid_declared)
+        for name, items in valid_declared.items():
+            names = [str(i) for i in items if i]
+            is_toolset = [
+                i in {"all", "*"} or i in TOOLSETS or i in RETIRED_CORE_BUNDLES or i in known_custom
+                or i in plugin_names or i in alias_names
+                for i in names
+            ]
+            new_map[name] = _ts(
+                f"Custom toolset from config.yaml ({name})",
+                tools=[i for i, ts in zip(names, is_toolset) if not ts],
+                includes=[i for i, ts in zip(names, is_toolset) if ts],
+            )
+
+        if new_map != old_map:
+            if new_map:
+                _SCOPED_CONFIG_TOOLSETS[scope] = new_map
+            else:
+                _SCOPED_CONFIG_TOOLSETS.pop(scope, None)
+            _definitions_generation += 1
+
+
+def strict_platform_toolsets(config: dict[str, Any]) -> bool:
+    """``agent.strict_platform_toolsets``: a platform with no ``platform_toolsets`` entry gets no tools at all, instead
+    of its default composite (for a plugin platform, the whole core bundle)."""
+    from utils.env import is_truthy_value
+
+    return is_truthy_value(((config or {}).get("agent") or {}).get("strict_platform_toolsets"))
 
 
 def get_toolset_info(name: str) -> Optional[dict[str, Any]]:
@@ -647,6 +772,10 @@ def _apply_toolset_selection(tools: set, names: list[str], quiet_mode: bool, *, 
 
 def _select_tool_names(enabled_toolsets: Optional[list[str]], disabled_toolsets: Optional[list[str]], quiet_mode: bool) -> set:
     """Tool names requested by the toolset selection (before check_fn filtering)."""
+    try:
+        register_config_toolsets()  # profile-defined ``custom_toolsets`` must exist before names resolve
+    except Exception:
+        logger.warning("custom_toolsets registration skipped", exc_info=True)
     tools: set = set()
     if enabled_toolsets is not None:
         enabled = list(enabled_toolsets)
@@ -983,8 +1112,16 @@ def _coerce_platform_toolsets_value(value, platform: str):
 
 
 def _get_platform_tools(config: dict, platform: str, *, include_default_mcp_servers: bool = True) -> set[str]:
-    """Resolve which individual toolset names are enabled for a platform."""
+    """Resolve which individual toolset names are enabled for a platform.
+
+    A platform the profile does not list falls back to its default composite, which for a plugin platform is the whole
+    core bundle. ``agent.strict_platform_toolsets`` turns that fallback into an empty set (no native, plugin or MCP
+    toolsets), so a restricted profile cannot gain tools on a platform it never named."""
+    register_config_toolsets(config)  # so ``custom_toolsets`` names listed for the platform resolve
     platform_toolsets = config.get("platform_toolsets") or {}
+    strict = strict_platform_toolsets(config)
+    if platform_toolsets.get(platform) is None and strict:
+        return set()
     toolset_names = _coerce_platform_toolsets_value(platform_toolsets.get(platform), platform)
     # An explicitly saved list (even a composite like ``hermes-discord``) is an opt-in to the platform's
     # native default-off toolsets — see _default_off_toolsets.
@@ -992,6 +1129,8 @@ def _get_platform_tools(config: dict, platform: str, *, include_default_mcp_serv
     # platform default). See #35527.
     explicitly_configured = isinstance(toolset_names, list)
     if not explicitly_configured:
+        if strict:
+            return set()
         toolset_names = [_platform_default_toolset(platform)]
     # YAML may parse bare numeric names (``12306:``) as int; normalise so sorted() never mixes types.
     toolset_names = [str(ts) for ts in toolset_names]
@@ -1018,14 +1157,16 @@ def _get_platform_tools(config: dict, platform: str, *, include_default_mcp_serv
     configurable_keys = _configurable_keys()
     plugin_ts_keys, scoped = _plugin_toolset_view()
     platform_default_keys = _platform_default_keys()
+    custom_ts_keys = config_toolset_names()
     # Plugin toolsets are first-class on a saved list: ``[hermes-cli, a2a]`` must survive filtering.
     # Plugin-provided toolsets are first-class on a platform-toolsets list — explicit config like
     # ``[hermes-cli, a2a]`` must survive filtering just like a built-in configurable toolset would. See
     # issue #81163.
     explicit_known_keys = configurable_keys | plugin_ts_keys
 
-    if any(ts in explicit_known_keys for ts in toolset_names):
-        enabled_toolsets = _explicit_toolsets(toolset_names, explicit_known_keys, config, platform, explicitly_configured)
+    if any(ts in explicit_known_keys or ts in custom_ts_keys for ts in toolset_names):
+        enabled_toolsets = _explicit_toolsets(
+            toolset_names, explicit_known_keys | custom_ts_keys, config, platform, explicitly_configured)
     else:
         enabled_toolsets = _composite_toolsets(toolset_names, platform, explicitly_configured)
 

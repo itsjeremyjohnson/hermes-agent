@@ -24,7 +24,7 @@ from hermes_platform.resolver.availability import Availability, availability
 from hermes_platform.resolver.base import Effort
 from hermes_platform.resolver.core import CheckState
 from typing import Any, List, Optional
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 from tools.mcp.models import _exc_str, _sanitize_error
 
 logger = logging.getLogger("tools.mcp.client")
@@ -175,7 +175,6 @@ def _is_streamable_http_rejection(exc: BaseException) -> bool:
     return code == -32603 and "server returned an error response" in str(root).lower()
 
 
-_HTTP_REJECTION_BODY_CHARS = 300
 # ``{JSON-RPC id: last HTTP status}`` of the tools/call requests ONE tool handler sent. mcp >= 2.0 runs each POST
 # in a copy of the sending task's context, so the response hook writes into the call that sent the request.
 _TOOL_CALL_STATUSES: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar(
@@ -211,11 +210,10 @@ async def _clear_prior_rpc_status(request) -> None:
 
 def _make_http_rejection_recorder(sink: dict):
     """httpx response hook for the owned Streamable HTTP client: remembers the last 4xx/5xx the server
-    sent (status, method, URL, head of the body). mcp >= 2.0 folds a non-2xx whose body it cannot
+    sent (status, method, URL). mcp >= 2.0 folds a non-2xx whose body it cannot
     parse as a JSON-RPC error into the opaque ``-32603 Server returned an error response`` — the
-    status and the server's own words (e.g. ``400 {"code":-32020,"message":"Unsupported
-    MCP-Protocol-Version"}``) never reach the exception, so this is the only place they can be
-    observed. SSE bodies are never read (a stream would block the hook).
+    status never reaches the exception, so this is the only place it can be observed. The hook reads
+    no bodies, so it never blocks on SSE, and no body text can reach a log or error message.
 
     Every response to a ``tools/call`` POST also lands in the sending handler's :data:`_TOOL_CALL_STATUSES`
     under the request's JSON-RPC id: a folded 401 is the only sign that call needs sign-in. The last leg
@@ -228,17 +226,8 @@ def _make_http_rejection_recorder(sink: dict):
             statuses[rid] = response.status_code
         if response.status_code < 400:
             return
-        body = ""
-        if response.headers.get("content-type", "").split(";")[0].strip().lower() != "text/event-stream":
-            try:
-                raw = await response.aread()  # buffered: the SDK's own aread() afterwards sees the same bytes
-                body = " ".join(raw[:_HTTP_REJECTION_BODY_CHARS * 4].decode("utf-8", "replace").split())
-            except Exception:
-                body = ""
-        from agent.redact import redact_sensitive_text
         sink.update(status=response.status_code, method=response.request.method,
-                    url=_shown_url(str(response.request.url)),
-                    body=redact_sensitive_text(body[:_HTTP_REJECTION_BODY_CHARS], redact_url_credentials=True))
+                    url=_safe_url(str(response.request.url)))
 
     return _record
 
@@ -246,7 +235,9 @@ def _make_http_rejection_recorder(sink: dict):
 def _describe_http_failure(exc: BaseException, rejection: dict) -> str:
     """``str(root cause)`` of a Streamable HTTP connect failure; when that root is the SDK's opaque
     ``-32603 Server returned an error response`` and the recorder saw the rejection, the HTTP status,
-    request URL and body head are appended so the message names what the server actually said."""
+    request method and URL are appended so the message names what the server rejected. The text reaches
+    errors and log files, so only the recorder’s sanitized URL is used and no response body is
+    shown: a body head cut inside a quoted credential escapes the log redactors."""
     root = _unwrap_exception_group(exc)
     text = str(root)
     opaque = (getattr(getattr(root, "error", None), "code", None) == -32603
@@ -254,22 +245,19 @@ def _describe_http_failure(exc: BaseException, rejection: dict) -> str:
     if not (opaque and rejection):
         return text
     detail = f"HTTP {rejection['status']} from {rejection['method']} {rejection['url']}"
-    if rejection["body"]:
-        detail += f": {rejection['body']}"
     return f"{text} ({detail})"
 
 
 def _credentials_rejected_error(server_name: str, rejection: dict) -> Optional[McpCredentialsRejectedError]:
     """The error for a 401/403 the recorder saw on a header-authenticated connect, else None. Header
-    values never reach the text."""
+    values and the response body never reach the text; the URL is the recorder's sanitized form."""
     status = rejection.get("status")
     if status not in (401, 403):
         return None
-    method, url, body = rejection["method"], rejection["url"], rejection["body"]
+    method, url = rejection["method"], rejection["url"]
     return McpCredentialsRejectedError(
-        f"MCP server '{server_name}': credentials rejected (HTTP {status} from {method} {url}"
-        f"{': ' + body if body else ''}); update the Authorization header or token for this server in "
-        "config.yaml or .env, then run /reload mcp", status=status)
+        f"MCP server '{server_name}': credentials rejected (HTTP {status} from {method} {url}); update the "
+        "Authorization header or token for this server in config.yaml or .env, then run /reload mcp", status=status)
 
 
 def _unwrap_exception_group(exc: BaseException) -> BaseException:
@@ -326,29 +314,102 @@ def _classify_mcp_failure(exc: BaseException) -> str:
     return "permanent" if permanent else "transient"
 
 
-def _validate_remote_mcp_url(server_name: str, url: Any) -> str:
-    """The stripped URL if valid http(s); else InvalidMcpUrlError naming the server (non-string, other scheme —
-    stdio servers use ``command`` — or empty host)."""
-    def _bad(detail: str) -> InvalidMcpUrlError:
-        from agent.redact import redact_sensitive_text
-        return InvalidMcpUrlError(
-            f"Invalid MCP URL for '{server_name}': {redact_sensitive_text(detail, redact_url_credentials=True)}")
+# The schemes a remote MCP URL may use. The validator accepts only these, and ``_safe_url`` shows only these,
+# so a secret written where the scheme goes is never echoed back.
+_REMOTE_SCHEMES = frozenset({"http", "https"})
+_SAFE_HOSTNAME = re.compile(r"[a-z0-9._~-]+")
+_SAFE_IPV6 = re.compile(r"[0-9a-f:.]+")
+_REDACTED_URL = "<redacted-url>"
+
+
+def _safe_url(url: Any) -> str:
+    """*url* reduced to scheme, host and port, built from the parse rather than cut out of the raw text; any
+    path is shown as ``/***`` (some MCP servers carry their credential in the path,
+    ``/api/mcp/s/<secret>/mcp``), and userinfo, query and fragment are dropped. It fails closed to
+    ``<redacted-url>`` when it cannot be sure what the parse means: no ``scheme://``, a scheme the validator
+    does not accept (``_REMOTE_SCHEMES``), a parse error, an ``@`` other than one userinfo separator inside the
+    authority (a raw ``?``, ``#`` or ``/`` before it moves the split), or a host or port that is not clean."""
     if not isinstance(url, str):
-        raise _bad(f"expected a string, got {type(url).__name__}")
+        return _REDACTED_URL
+    raw_scheme, sep, _ = url.strip().partition("://")
+    if not sep or raw_scheme.lower() not in _REMOTE_SCHEMES:
+        return _REDACTED_URL
+    try:
+        parts = urlsplit(url.strip())
+        host, port = parts.hostname, parts.port  # ``port`` raises ValueError when it is not a number
+    except ValueError:
+        return _REDACTED_URL
+    if parts.scheme != raw_scheme.lower():  # the parse read a different scheme from the raw text
+        return _REDACTED_URL
+    authority = parts.netloc.rpartition("@")[2]
+    if not host or url.count("@") != parts.netloc.count("@") or parts.netloc.count("@") > 1:
+        return _REDACTED_URL
+    if _SAFE_HOSTNAME.fullmatch(host):
+        shown = host
+    elif _SAFE_IPV6.fullmatch(host) and ":" in host:
+        shown = f"[{host}]"
+    else:
+        return _REDACTED_URL
+    if port is not None:
+        shown += f":{port}"
+    if authority.lower() != shown:  # e.g. ``host:`` or a zone id: the parse dropped something it did not explain
+        return _REDACTED_URL
+    return f"{parts.scheme}://{shown}" + ("" if not parts.path else "/" if parts.path == "/" else "/***")
+
+
+def _validate_remote_mcp_url(server_name: str, url: Any) -> str:
+    """The stripped URL if valid http(s); else InvalidMcpUrlError naming the server (non-string, other scheme
+    since stdio servers use ``command``, empty host, or a URL that httpx cannot parse). httpx judges both the
+    value as given, which is what the transport sends, and the stripped value. Each message is fixed text plus
+    the :func:`_safe_url` form; a parser's own exception text is never shown, because it can quote the
+    userinfo, and nothing is chained for ``_format_connect_error`` to print: every raise is outside an
+    ``except`` block (no ``__context__``) and ``from None`` (no ``__cause__``)."""
+    def _bad(detail: str) -> InvalidMcpUrlError:
+        return InvalidMcpUrlError(f"Invalid MCP URL for '{server_name}': {detail} ({_safe_url(url)!r})")
+    if not isinstance(url, str):
+        raise InvalidMcpUrlError(f"Invalid MCP URL for '{server_name}': expected a string, "
+                                 f"got {type(url).__name__}") from None
     stripped = url.strip()
     if not stripped:
-        raise _bad("empty url")
-    try:
-        parsed = urlparse(stripped)
-    except Exception as exc:
-        raise _bad(f"{stripped!r} ({exc})") from exc
-    if parsed.scheme.lower() not in {"http", "https"}:
-        raise _bad(f"scheme must be http or https, got {parsed.scheme!r} ({stripped!r})")
+        raise InvalidMcpUrlError(f"Invalid MCP URL for '{server_name}': empty url") from None
+    parsed = _parse_or_none(stripped)
+    if parsed is None:
+        raise _bad("not a valid URL") from None
+    if parsed.scheme.lower() not in _REMOTE_SCHEMES:
+        raise _bad("scheme must be " + " or ".join(sorted(_REMOTE_SCHEMES))) from None
     if not parsed.netloc:
-        raise _bad(f"missing host ({stripped!r})")
+        raise _bad("missing host") from None
     if not parsed.hostname:  # ``urlparse`` accepts ``http://:8080`` (empty host, explicit port)
-        raise _bad(f"missing hostname ({stripped!r})")
+        raise _bad("missing hostname") from None
+    if not (_httpx_parses(url) and _httpx_parses(stripped)):
+        raise _bad("not a valid URL") from None
     return stripped
+
+
+def _parse_or_none(url: str):
+    """``urlparse(url)`` with its port checked, or None when either raises. The exception is dropped here, not
+    chained: its text can quote the netloc (``... contains invalid characters under NFKC normalization``)."""
+    try:
+        parsed = urlparse(url)
+        _ = parsed.port
+        return parsed
+    except ValueError:
+        return None
+
+
+def _httpx_parses(url: str) -> bool:
+    """False when the SDK's httpx refuses *url*: it would raise ``InvalidURL`` at connect with text such as
+    ``Invalid port: '<the characters after the colon>'``, which can be a password."""
+    from tools.mcp import connection as _conn  # health: allow PLC0415 -- avoid connection<->errors cycle
+
+    httpx_mod = _conn.sdk_httpx()
+    if httpx_mod is None:
+        return True
+    try:
+        httpx_mod.URL(url)
+    except Exception:  # health: allow BLE001 -- any refusal means the URL cannot be used; its text is not shown
+        return False
+    return True
 
 
 def _resolve_client_cert(server_name: str, config: dict):

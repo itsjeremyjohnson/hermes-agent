@@ -347,6 +347,10 @@ def _build_child_agent(
     child._print_fn = getattr(parent_agent, "_print_fn", None)
     # An inherited launch key stays the child's credential too (#142362); a different key never matches it.
     child._launch_api_key = getattr(parent_agent, "_launch_api_key", None)
+    # max_tokens already rides the kwargs; the hard cap keeps a child's truncation retries under it too.
+    hard_output_cap = getattr(parent_agent, "_hard_output_cap", None)
+    if isinstance(hard_output_cap, int):
+        child._hard_output_cap = hard_output_cap
     _apply_child_cache_ttl(child)
     if child_session_db is not None:
         child._owns_session_db = True  # released by the child's close(), never by the parent

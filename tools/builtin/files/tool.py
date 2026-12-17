@@ -25,6 +25,7 @@ from tools.results import GUARDRAIL_REFUSAL_KEY
 from tools.user_device.routes import current_machine_shell
 from tools.builtin.files.v4a import PATCH_SHAPE_ERROR, PatchShape, patch_shape
 from tools.builtin.files.binary import has_binary_extension, is_sqlite_database
+from tools.arg_coercion import ToolArgError, numeric_arg
 from tools.skill_provenance import is_background_review
 from tools.builtin.files.operations import ShellFileOperations
 from tools.builtin.files.models import (
@@ -265,7 +266,7 @@ def _filter_read_blocked_search_results(result, task_id: str = "default") -> int
 
     def _allowed(path: str) -> bool:
         nonlocal omitted
-        if get_read_block_error(_resolved_match_path(path, task_id)):
+        if get_read_block_error(_resolved_match_path(path, task_id), requested=path):
             omitted += 1
             return False
         return True
@@ -657,10 +658,10 @@ def _read_device_base(path: str, task_id: str) -> tuple[Path | PurePosixPath | N
         return None, True
 
 
-def _denied_or_directory_listing(resolved, task_id: str) -> str | None:
+def _denied_or_directory_listing(resolved, task_id: str, requested: str) -> str | None:
     """The denylist refusal for a read, else a host directory's listing (``ls -la``), else None.
     The denylist runs first so a protected directory is never listed."""
-    block_error = get_read_block_error(str(resolved))
+    block_error = get_read_block_error(str(resolved), requested=requested)
     if block_error:
         return tool_error(block_error)
     if _file_ops_uses_host_paths(_get_file_ops(task_id)) and os.path.isdir(resolved):
@@ -716,7 +717,7 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, 
         # credential stores). Runs BEFORE document extraction so a
         # protected SQLite store (state.db) cannot be read through the extractor. Pass the RESOLVED path: the denylist's own
         # resolve() uses the process cwd and would miss a relative "auth.json".
-        refused_or_listed = _denied_or_directory_listing(_resolved, task_id)
+        refused_or_listed = _denied_or_directory_listing(_resolved, task_id, path)
         if refused_or_listed is not None:
             return refused_or_listed
 
@@ -1218,6 +1219,10 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
     """Search for content or files."""
     try:
         offset, limit = normalize_search_pagination(offset, limit)
+        try:  # "3x" raised TypeError at `context > 0`
+            context = numeric_arg(context, "context", unit="lines") or 0
+        except ToolArgError as exc:
+            return tool_error(str(exc))
         # Negative context searches like 0; normalize so the repeat key agrees.
         if isinstance(context, int) and context < 0:
             context = 0
@@ -1253,7 +1258,7 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
             # path is itself denylisted (that error wins).
             if isinstance(exc, RuntimeError) and not get_read_block_error(path):
                 raise
-        block_error = get_read_block_error(resolved_search_path)
+        block_error = get_read_block_error(resolved_search_path, requested=path)
         if block_error:
             return tool_error(block_error)
 

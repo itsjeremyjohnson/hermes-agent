@@ -32,6 +32,15 @@ from gateway.platforms._shared import (
 )
 
 from .cards import card_spec_to_cards_v2, format_message as _format_message
+from .thread_context import profile_thread_context_store
+from .access_policy import (
+    GoogleChatAccessMixin,
+    _truthy_setting,
+    _normalize_reply_to_mode,
+    _normalize_gchat_groups,
+    _http_event_identity_allowed,
+    _parity_yaml_or_env,
+)
 
 
 def _adc_would_borrow_foreign_credentials() -> bool:
@@ -55,6 +64,7 @@ MediaFileUpload: Any = None
 HttpError: Any = Exception  # type: ignore
 
 _google_modules_loaded: bool = False
+_google_modules_lock = threading.Lock()
 # (global name, module, attribute-or-None) rebound by ``_load_google_modules``.
 _GOOGLE_IMPORTS = (
     ("httplib2", "httplib2", None), ("pubsub_v1", "google.cloud.pubsub_v1", None),
@@ -111,22 +121,22 @@ def _verify_google_id_token(token: str, audience: str) -> dict[str, Any]:
 
 
 def _load_google_modules() -> bool:
-    """Lazily import the google stack (idempotent); True when the optional deps exist."""
+    """Lazily load the Google stack once, including for parallel standalone sends."""
     global GOOGLE_CHAT_AVAILABLE, _google_modules_loaded
-    if _google_modules_loaded:
+    with _google_modules_lock:
+        if not _google_modules_loaded:
+            try:
+                loaded = {
+                    name: getattr(importlib.import_module(module), attr) if attr else importlib.import_module(module)
+                    for name, module, attr in _GOOGLE_IMPORTS
+                }
+            except ImportError:
+                GOOGLE_CHAT_AVAILABLE = False
+            else:
+                globals().update(loaded)
+                GOOGLE_CHAT_AVAILABLE = True
+            _google_modules_loaded = True
         return GOOGLE_CHAT_AVAILABLE
-    _google_modules_loaded = True
-    try:
-        loaded = {
-            name: getattr(importlib.import_module(module), attr) if attr else importlib.import_module(module)
-            for name, module, attr in _GOOGLE_IMPORTS
-        }
-    except ImportError:
-        GOOGLE_CHAT_AVAILABLE = False
-        return False
-    globals().update(loaded)
-    GOOGLE_CHAT_AVAILABLE = True
-    return True
 
 from gateway.config import Platform, PlatformConfig
 
@@ -383,17 +393,19 @@ def _thread_body(text: str, thread_id: Optional[str]) -> dict[str, Any]:
     return body
 
 
-def _create_kwargs(chat_id: str, body: dict[str, Any]) -> dict[str, Any]:
+def _create_kwargs(chat_id: str, body: dict[str, Any], *, strict_thread: bool = False) -> dict[str, Any]:
     """messages.create kwargs. With ``thread.name`` we MUST pass
     ``messageReplyOption=REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD`` — the default silently
     ignores thread.name; FALLBACK (vs OR_FAIL) still delivers when the thread is gone."""
     kwargs: dict[str, Any] = {"parent": chat_id, "body": body}
     if (body.get("thread") or {}).get("name"):
-        kwargs["messageReplyOption"] = "REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD"
+        kwargs["messageReplyOption"] = (
+            "REPLY_MESSAGE_OR_FAIL" if strict_thread else "REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD")
     return kwargs
 
 
-class GoogleChatAdapter(BasePlatformAdapter):
+
+class GoogleChatAdapter(GoogleChatAccessMixin, BasePlatformAdapter):
     """Google Chat bot adapter: Pub/Sub pull (or HTTP callbacks) + Chat REST API. Env vars
     are documented in gateway/config.py (GOOGLE_CHAT_PROJECT_ID, GOOGLE_CHAT_SUBSCRIPTION_NAME,
     GOOGLE_CHAT_SERVICE_ACCOUNT_JSON + optional allowlist/home-channel/flow-control keys)."""
@@ -433,18 +445,19 @@ class GoogleChatAdapter(BasePlatformAdapter):
         self._last_sender_by_chat: dict[str, str] = {}
         self._dedup = MessageDeduplicator()
         self._shutting_down = False
-        self._typing_messages: dict[str, str] = {}
+        self._typing_messages: dict[tuple[str, Optional[str]], str] = {}
         self._clarify_state, self._rate_limit_hits = {}, {}
         # Last inbound thread per space: DMs get a NEW thread per top-level message but users
         # see one conversation, so thread_id leaves the source (stable session key) and is cached here.
         self._last_inbound_thread: dict[str, str] = {}
         from hermes_constants import get_hermes_home as _get_hermes_home
         self._thread_count_store = _ThreadCountStore(_get_hermes_home() / "google_chat_thread_counts.json")
-        # In-flight typing-card creates per chat_id: reserved BEFORE the API call so
-        # concurrent _keep_typing calls wait instead of duplicating cards.
-        self._typing_card_inflight: dict[str, asyncio.Event] = {}
+        self._thread_context_store = profile_thread_context_store()
+        # Reserve each space/thread slot BEFORE the API call so concurrent
+        # _keep_typing calls in one thread wait without blocking other threads.
+        self._typing_card_inflight: dict[tuple[str, Optional[str]], asyncio.Event] = {}
         # Typing cards that lost a race with send(); patched away at end of turn.
-        self._orphan_typing_messages: dict[str, list[str]] = {}
+        self._orphan_typing_messages: dict[tuple[str, Optional[str]], list[str]] = {}
         # Snapshot profile-scoped settings now: Pub/Sub callbacks run on threads
         # where the ContextVar secret scope is unavailable.
         extra = self.config.extra
@@ -458,6 +471,32 @@ class GoogleChatAdapter(BasePlatformAdapter):
             extra, "http_events_audience", "GOOGLE_CHAT_HTTP_EVENTS_AUDIENCE", self._http_events_url)
         self._http_events_service_account_email = self._str_setting(
             extra, "http_events_service_account_email", "GOOGLE_CHAT_HTTP_EVENTS_SERVICE_ACCOUNT_EMAIL").lower()
+        self._http_events_app_principal = str(_parity_yaml_or_env(
+            extra, "http_events_app_principal", "GOOGLE_CHAT_HTTP_EVENTS_APP_PRINCIPAL") or "").strip()
+        self._bot_user = str(_parity_yaml_or_env(extra, "bot_user", "GOOGLE_CHAT_BOT_USER") or "").strip()
+        require_mention = _parity_yaml_or_env(extra, "require_mention", "GOOGLE_CHAT_REQUIRE_MENTION")
+        self._dm_policy = str(_parity_yaml_or_env(extra, "dm_policy", "GOOGLE_CHAT_DM_POLICY") or "").strip().lower()
+        self._group_policy = str(_parity_yaml_or_env(
+            extra, "group_policy", "GOOGLE_CHAT_GROUP_POLICY") or "").strip().lower()
+        self._groups = _normalize_gchat_groups(extra.get("groups"))
+        self._source_parity_access = bool(self._dm_policy or self._group_policy or self._groups)
+        if self._source_parity_access:
+            if not self._dm_policy:
+                self._dm_policy = "pairing"
+            if not self._group_policy:
+                self._group_policy = "allowlist"
+            self._require_mention = True if require_mention is None else _truthy_setting(require_mention)
+        else:
+            self._require_mention = _truthy_setting(require_mention)
+        raw_mode = getattr(self.config, "reply_to_mode", None)
+        if raw_mode is None:
+            raw_mode = extra.get("reply_to_mode")
+        self._reply_to_mode = _normalize_reply_to_mode(raw_mode)
+
+    @property
+    def enforces_own_access_policy(self) -> bool:
+        """Parity mode gates group/DM access at intake via dm_policy/group_policy."""
+        return self._source_parity_access
 
     @staticmethod
     def _int_setting(extra: dict[str, Any], key: str, env_name: str, default: int) -> int:
@@ -469,6 +508,31 @@ class GoogleChatAdapter(BasePlatformAdapter):
     @staticmethod
     def _str_setting(extra: dict[str, Any], key: str, env_name: str, fallback: str = "") -> str:
         return (extra.get(key) or _get_scoped_secret(env_name, "") or fallback).strip()
+
+    def _original_thread_context(self, space_name: str, msg: dict[str, Any]) -> Optional[dict[str, Any]]:
+        try:
+            return self._thread_context_store.get(space_name, (msg.get("thread") or {}).get("name"))
+        except Exception:
+            logger.warning("[GoogleChat] thread context read failed", exc_info=True)
+            return None
+
+    @staticmethod
+    def _explicit_thread_target(metadata: Optional[dict[str, Any]]) -> bool:
+        return bool(metadata and metadata.get("thread_id")
+                    and (metadata.get("job_id") or metadata.get("explicit_thread_target")))
+
+    def _should_thread_chunk(self, chunk_index: int, thread_id: Optional[str], *, explicit: bool) -> bool:
+        if not thread_id:
+            return False
+        # Legacy send() threaded every create-path chunk. PlatformConfig defaults
+        # reply_to_mode to "first"; only source-parity policy honors first/off.
+        if explicit or not self._source_parity_access:
+            return True
+        if self._reply_to_mode == "off":
+            return False
+        if self._reply_to_mode == "all":
+            return True
+        return chunk_index == 0
 
     # -- configuration -------------------------------------------------------
     def _load_sa_credentials(self) -> Any:
@@ -670,9 +734,12 @@ class GoogleChatAdapter(BasePlatformAdapter):
             logger.warning("[GoogleChat] thread-count store load failed (treating all threads as fresh)", exc_info=True)
         if subscription_path is not None and not await self._check_subscription(subscription_path, credentials):
             return False
-        # Resolve bot user_id (eager): cache first, then members.list.
+        # Resolve bot user_id (eager): configured identity wins, then cache, then members.list.
+        # Mention gating uses this value immediately; do not wait for a membership lookup.
         self._bot_user_id = self._load_cached_bot_id()
-        if not self._bot_user_id:
+        if self._bot_user:
+            self._bot_user_id = self._bot_user
+        elif not self._bot_user_id:
             self._bot_user_id = await self._resolve_bot_user_id()
             if self._bot_user_id:
                 self._save_cached_bot_id(self._bot_user_id)
@@ -813,6 +880,8 @@ class GoogleChatAdapter(BasePlatformAdapter):
         # Self-filter: drop bot-sourced messages (own replies and other bots).
         if (msg.get("sender") or {}).get("type") == "BOT":
             return None
+        if not self._should_accept_inbound(msg, space):
+            return None
         # Dedup guard — Pub/Sub is at-least-once.
         msg_name = msg.get("name") or ""
         if msg_name and self._dedup.is_duplicate(msg_name):
@@ -862,7 +931,7 @@ class GoogleChatAdapter(BasePlatformAdapter):
                 if "created" in ce_type:
                     # ADDED_TO_SPACE for this bot — resolve self user_id.
                     member = (mpl.get("membership") or {}).get("member") or {}
-                    if member.get("type") == "BOT" and not self._bot_user_id and member.get("name"):
+                    if member.get("type") == "BOT" and not self._bot_user and not self._bot_user_id and member.get("name"):
                         self._bot_user_id = member["name"]
                         self._save_cached_bot_id(member["name"])
                     logger.info("[GoogleChat] ADDED_TO_SPACE %s", space.get("name", "?"))
@@ -904,7 +973,8 @@ class GoogleChatAdapter(BasePlatformAdapter):
             self._thread_count_store.decr(space_name, thread_name)
 
     def verify_http_event_request(self, auth_header: str) -> tuple[bool, str]:
-        if not self._http_events_audience or not self._http_events_service_account_email:
+        configured_emails = self._configured_http_emails()
+        if not self._http_events_audience or not (self._http_events_app_principal or configured_emails):
             return False, "google_chat_http_events_not_configured"
         token = auth_header[7:].strip() if auth_header.startswith("Bearer ") else ""
         if not token:
@@ -914,10 +984,9 @@ class GoogleChatAdapter(BasePlatformAdapter):
         except Exception as exc:
             logger.warning("[GoogleChat] HTTP event bearer verification failed: %s", _exc_text(exc))
             return False, "invalid_google_bearer"
-        expected = {item.strip().lower() for item in self._http_events_service_account_email.split(",") if item.strip()}
-        if str(claims.get("email") or "").strip().lower() not in expected:
-            return False, "unexpected_google_bearer_identity"
-        return True, ""
+        return _http_event_identity_allowed(
+            claims, app_principal=self._http_events_app_principal, configured_emails=configured_emails,
+        )
 
     async def _dispatch_message(self, msg: dict[str, Any], envelope: dict[str, Any]) -> None:
         """Translate a Chat message to a MessageEvent and hand off.
@@ -954,8 +1023,8 @@ class GoogleChatAdapter(BasePlatformAdapter):
         space_type = (space.get("type") or space.get("spaceType") or "").upper()
         thread_name = (msg.get("thread") or {}).get("name") or None
         sender = msg.get("sender") or {}
-        sender_name = sender.get("name") or ""
-        sender_email = sender.get("email") or ""
+        sender_name = str(sender.get("name") or "").strip()
+        sender_email = str(sender.get("email") or "").strip()
         # Cache the asker's email per space so _send_file picks the right per-user
         # OAuth token (lower-cased to match the sanitized token-file lookup).
         if sender_email and space_name:
@@ -987,14 +1056,24 @@ class GoogleChatAdapter(BasePlatformAdapter):
             if thread_name and space_name:
                 self._last_inbound_thread[space_name] = thread_name
 
+        # Legacy: email is canonical (GOOGLE_CHAT_ALLOWED_USERS). Source-parity mode
+        # keys pairing/group users on the stable ``users/{id}`` resource name.
+        if self._source_parity_access:
+            user_id, user_id_alt = (sender_name or sender_email), (sender_email or None)
+        else:
+            user_id, user_id_alt = (sender_email or sender_name), (sender_name or None)
+
         media_urls: list[str] = []
         media_types: list[str] = []
         message_type = MessageType.TEXT
         # The fetch spends the bot's credentials and disk on a sender-chosen file: only the gateway's explicit
         # True permits it. The message still dispatches so the runner applies denial/pairing.
         attachments = msg.get("attachment") or []
-        if attachments and self._is_sender_authorized(sender_email or sender_name, chat_type, space_name,
-                                                      thread_id=session_thread_id) is not True:
+        senders = (user_id, user_id_alt) if self._source_parity_access else (user_id,)
+        if attachments and not any(
+            self._is_sender_authorized(candidate, chat_type, space_name, thread_id=session_thread_id) is True
+            for candidate in dict.fromkeys(senders) if candidate
+        ):
             attachments = []
         for att in attachments:
             try:
@@ -1013,14 +1092,18 @@ class GoogleChatAdapter(BasePlatformAdapter):
             message_type = MessageType.COMMAND
         source = self.build_source(
             chat_id=space_name, chat_name=space.get("displayName") or space.get("name") or "", chat_type=chat_type,
-            # Email is the canonical id (allowlists use emails); the ``users/{id}``
-            # resource name moves to user_id_alt.
-            user_id=(sender_email or sender_name), user_name=sender.get("displayName") or sender_email or sender_name,
-            thread_id=session_thread_id, user_id_alt=(sender_name or None), message_id=msg.get("name") or None,
+            # Source-parity keeps users/{id} as the primary id. Otherwise email is canonical
+            # and the resource name stays on user_id_alt. message_id is the upstream event id.
+            user_id=user_id, user_name=sender.get("displayName") or sender_email or sender_name,
+            thread_id=session_thread_id, user_id_alt=user_id_alt, message_id=msg.get("name") or None,
         )
+        original = self._original_thread_context(space_name, msg)
         return MessageEvent(
             text=text, message_type=message_type, source=source, raw_message=msg, message_id=msg.get("name") or None,
             media_urls=media_urls, media_types=media_types,
+            reply_to_message_id=original["message_id"] if original else None,
+            reply_to_text=original["text"] if original else None,
+            reply_to_is_own_message=bool(original),
         )
 
     async def _download_attachment(self, attachment: dict[str, Any]) -> tuple[Optional[str], Optional[str]]:
@@ -1091,7 +1174,9 @@ class GoogleChatAdapter(BasePlatformAdapter):
         """Send a text message; ``metadata`` may carry ``thread_id``. A tracked typing card is
         patched in place (delete would leave a "Message deleted" tombstone) with the first
         chunk, further chunks are new messages; ``_keep_typing`` is paused meanwhile."""
+        explicit = self._explicit_thread_target(metadata)
         thread_id = self._resolve_thread_id(reply_to, metadata, chat_id=chat_id)
+        typing_key = (chat_id, thread_id)
         self.pause_typing_for_chat(chat_id)
         try:
             # Format BEFORE chunking so the size limit applies to the rendered form.
@@ -1099,19 +1184,22 @@ class GoogleChatAdapter(BasePlatformAdapter):
             if not chunks:
                 return SendResult(success=False, error="empty message")
             last_result: Optional[SendResult] = None
-            typing_msg_name = self._typing_messages.pop(chat_id, None)
+            typing_msg_name = self._typing_messages.pop(typing_key, None)
             if typing_msg_name == _TYPING_CONSUMED_SENTINEL:
                 typing_msg_name = None
             patched_typing = False
             for idx, chunk in enumerate(chunks):
-                # Only set thread on the create path; patch inherits.
-                body = _thread_body(chunk, thread_id if (idx > 0 or not typing_msg_name) else None)
+                # Only set thread on the create path; patch inherits. reply_to_mode=all
+                # keeps later chunks in the inbound thread; off/first drop or limit it.
+                chunk_thread = thread_id if self._should_thread_chunk(idx, thread_id, explicit=explicit) else None
+                body = _thread_body(chunk, chunk_thread if (idx > 0 or not typing_msg_name) else None)
                 try:
                     if idx == 0 and typing_msg_name:
-                        last_result = await self._patch_message(typing_msg_name, body)
+                        last_result = await self._patch_message(
+                            typing_msg_name, body, root_space=chat_id if not thread_id else None)
                         patched_typing = True
                     else:
-                        last_result = await self._create_message(chat_id, body)
+                        last_result = await self._create_message(chat_id, body, strict_thread=explicit)
                 except HttpError as exc:
                     status = _http_status(exc)
                     if status == 403:
@@ -1125,7 +1213,8 @@ class GoogleChatAdapter(BasePlatformAdapter):
                         if idx == 0 and typing_msg_name:
                             logger.info("[GoogleChat] Typing card disappeared; creating new message")
                             typing_msg_name = None
-                            last_result = await self._create_message(chat_id, body)
+                            last_result = await self._create_message(
+                                chat_id, _thread_body(chunk, chunk_thread), strict_thread=explicit)
                             continue
                         logger.info("[GoogleChat] send target 404; skipping")
                         return SendResult(success=False, error="target not found")
@@ -1139,7 +1228,7 @@ class GoogleChatAdapter(BasePlatformAdapter):
             # Sentinel keeps a trailing _keep_typing tick from posting a fresh marker that
             # stop_typing would then delete and tombstone. Cleared in on_processing_complete.
             if patched_typing:
-                self._typing_messages[chat_id] = _TYPING_CONSUMED_SENTINEL
+                self._typing_messages[typing_key] = _TYPING_CONSUMED_SENTINEL
             return last_result
         finally:
             self.resume_typing_for_chat(chat_id)
@@ -1201,7 +1290,13 @@ class GoogleChatAdapter(BasePlatformAdapter):
         if len(content) > _MAX_TEXT_LENGTH:
             content = content[: _MAX_TEXT_LENGTH - 1] + "…"
         try:
-            return await self._patch_message(message_id, {"text": content})
+            result = await self._patch_message(message_id, {"text": content})
+            if result.success:
+                try:
+                    self._thread_context_store.update_root_text(message_id, content)
+                except (OSError, ValueError, TypeError, AttributeError):
+                    logger.warning("[GoogleChat] accepted edit but thread context update failed", exc_info=True)
+            return result
         except HttpError as exc:
             if _http_status(exc) == 429:
                 self._note_rate_limit(chat_id)
@@ -1227,7 +1322,8 @@ class GoogleChatAdapter(BasePlatformAdapter):
             logger.debug("[GoogleChat] delete_message failed", exc_info=not _proxy_error(exc))
         return False
 
-    async def _patch_message(self, message_name: str, body: dict[str, Any]) -> SendResult:
+    async def _patch_message(self, message_name: str, body: dict[str, Any], *,
+                             root_space: Optional[str] = None) -> SendResult:
         """Update a message's text (and optionally cards) in-place."""
         update_mask = ",".join(k for k in ("text", "cardsV2") if k in body) or "text"
         patch_body = {k: v for k, v in body.items() if k != "thread"}  # thread is immutable
@@ -1235,7 +1331,8 @@ class GoogleChatAdapter(BasePlatformAdapter):
             lambda: self._chat_api.spaces().messages().patch(name=message_name, updateMask=update_mask, body=patch_body)
             .execute(http=self._new_authed_http())
         )
-        return SendResult(success=True, message_id=resp.get("name", message_name))
+        receipt = self._record_root_context(root_space, body, resp) if root_space else None
+        return SendResult(success=True, message_id=resp.get("name", message_name), raw_response=receipt)
 
     def _chunk_text(self, text: str) -> list[str]:
         chunks: list[str] = []
@@ -1265,7 +1362,13 @@ class GoogleChatAdapter(BasePlatformAdapter):
         """Thread to reply under, or None: ``metadata['thread_id']`` → ``thread_name`` /
         ``thread_ts`` aliases → ``reply_to`` when already a ``spaces/X/threads/Y`` name →
         ``_last_inbound_thread[chat_id]`` (else DM replies land top-level). Cron deliveries
-        (``job_id`` in metadata) skip the last fallback so output is not buried in a stale thread."""
+        (``job_id`` in metadata) skip the last fallback so output is not buried in a stale thread.
+        Reply policy applies to automatic replies. An explicit cron or send_message
+        destination is already authorized as a particular space and thread."""
+        if self._explicit_thread_target(metadata):
+            return str(metadata["thread_id"])
+        if self._source_parity_access and self._reply_to_mode == "off":
+            return None
         if metadata:
             for key in ("thread_id", "thread_name", "thread_ts"):
                 if metadata.get(key):
@@ -1311,15 +1414,27 @@ class GoogleChatAdapter(BasePlatformAdapter):
             except Exception:
                 logger.debug("[GoogleChat] outbound thread-count incr failed", exc_info=True)
 
-    async def _create_message(self, chat_id: str, body: dict[str, Any]) -> SendResult:
+    async def _create_message(self, chat_id: str, body: dict[str, Any], *,
+                              record_context: bool = True, strict_thread: bool = False) -> SendResult:
         """POST spaces/{space}/messages via REST (with retry), returning SendResult."""
-        kwargs = _create_kwargs(chat_id, body)
+        kwargs = _create_kwargs(chat_id, body, strict_thread=strict_thread)
         resp = await self._call_with_retry(
             lambda: self._chat_api.spaces().messages().create(**kwargs).execute(http=self._new_authed_http()),
             op_name="messages.create",
         )
         self._track_outbound_thread(chat_id, resp)
-        return SendResult(success=True, message_id=resp.get("name"))
+        receipt = self._record_root_context(chat_id, body, resp) if record_context else None
+        return SendResult(success=True, message_id=resp.get("name"), raw_response=receipt)
+
+    def _record_root_context(self, chat_id: str, body: dict[str, Any], resp: dict[str, Any]) -> dict[str, Any]:
+        receipt = {"thread_id": (resp.get("thread") or {}).get("name")}
+        try:
+            receipt["context_recorded"] = self._thread_context_store.record(chat_id, body, resp)
+        except Exception as exc:
+            # The API accepted the message. Returning failure would invite duplicate sends.
+            receipt.update(context_recorded=False, context_error=str(exc))
+            logger.warning("[GoogleChat] accepted message but thread context persistence failed", exc_info=True)
+        return receipt
 
     async def send_typing(self, chat_id: str, metadata: Any = None) -> None:
         """Post a visible 'Hermes is thinking…' marker (Chat has no typing API); ``send()``
@@ -1328,43 +1443,45 @@ class GoogleChatAdapter(BasePlatformAdapter):
         ``wait_for(timeout=1.5)``: a cancelled create would still land an unrecorded card and
         the next tick would create a second, so the slot is reserved with an in-flight Event
         and the create runs in a shielded task that records the msg_id regardless."""
-        # Already have a card (real msg_id, sentinel, or in-flight) — bail.
-        if chat_id in self._typing_messages:
+        thread_id = self._resolve_thread_id(reply_to=None, metadata=metadata, chat_id=chat_id)
+        typing_key = (chat_id, thread_id)
+        # Already have a card (real msg_id, sentinel, or in-flight) in this thread.
+        if typing_key in self._typing_messages:
             return
-        if chat_id in self._typing_card_inflight:
+        if typing_key in self._typing_card_inflight:
             # Bounded wait for the running create so "the card is up when we return".
             with contextlib.suppress(asyncio.TimeoutError, KeyError):
-                await asyncio.wait_for(self._typing_card_inflight[chat_id].wait(), timeout=5.0)
+                await asyncio.wait_for(self._typing_card_inflight[typing_key].wait(), timeout=5.0)
             return
-        thread_id = self._resolve_thread_id(reply_to=None, metadata=metadata, chat_id=chat_id)
         body = _thread_body(getattr(self.config, "typing_status_text", None) or t("platform.google_chat.typing.thinking"), thread_id)
-        self._typing_card_inflight[chat_id] = completed = asyncio.Event()
+        self._typing_card_inflight[typing_key] = completed = asyncio.Event()
 
         async def _create_and_record() -> None:
             try:
-                result = await self._create_message(chat_id, body)
+                result = await self._create_message(chat_id, body, record_context=False)
                 if result.success and result.message_id:
-                    if chat_id not in self._typing_messages:
-                        self._typing_messages[chat_id] = result.message_id
+                    if typing_key not in self._typing_messages:
+                        self._typing_messages[typing_key] = result.message_id
                     else:
                         # send() or another create claimed the slot first: orphan;
                         # on_processing_complete cleans it up.
-                        self._orphan_typing_messages.setdefault(chat_id, []).append(result.message_id)
+                        self._orphan_typing_messages.setdefault(typing_key, []).append(result.message_id)
             except Exception as exc:
                 logger.debug("[GoogleChat] send_typing background create failed", exc_info=not _proxy_error(exc))
             finally:
-                self._typing_card_inflight.pop(chat_id, None)
+                self._typing_card_inflight.pop(typing_key, None)
                 completed.set()
 
         # The shielded task keeps running if our awaiter is cancelled.
         await asyncio.shield(asyncio.create_task(_create_and_record()))
 
-    async def stop_typing(self, chat_id: str) -> None:
+    async def stop_typing(self, chat_id: str, metadata: Any = None) -> None:
         """NO-OP for a live card: upstream calls ``stop_typing`` BEFORE ``send()`` patches it
         (deleting would tombstone). Only the SENTINEL is popped so the next turn starts clean;
         stranded cards are reaped by ``on_processing_complete``."""
-        if self._typing_messages.get(chat_id) == _TYPING_CONSUMED_SENTINEL:
-            self._typing_messages.pop(chat_id, None)
+        typing_key = (chat_id, self._resolve_thread_id(None, metadata, chat_id=chat_id))
+        if self._typing_messages.get(typing_key) == _TYPING_CONSUMED_SENTINEL:
+            self._typing_messages.pop(typing_key, None)
 
     async def _patch_quietly(self, message_name: str, text: str, log_msg: str, *log_args: Any) -> None:
         try:
@@ -1379,29 +1496,37 @@ class GoogleChatAdapter(BasePlatformAdapter):
         if event.source is None:
             return
         chat_id = event.source.chat_id
+        thread_id = getattr(event.source, "thread_id", None)
+        if thread_id:
+            thread_id = self._resolve_thread_id(None, {"thread_id": thread_id}, chat_id=chat_id)
+        typing_key = (chat_id, thread_id)
         try:
-            current = self._typing_messages.pop(chat_id, None)
+            current = self._typing_messages.pop(typing_key, None)
             if current and current != _TYPING_CONSUMED_SENTINEL:
                 label = t("platform.google_chat.typing.interrupted" if outcome == ProcessingOutcome.CANCELLED
                           else "platform.google_chat.typing.no_reply")
                 await self._patch_quietly(current, label, "[GoogleChat] on_processing_complete patch fallback failed")
-            for orphan_id in self._orphan_typing_messages.pop(chat_id, []):
+            for orphan_id in self._orphan_typing_messages.pop(typing_key, []):
                 await self._patch_quietly(orphan_id, "·", "[GoogleChat] orphan typing-card patch failed: %s", orphan_id)
         except Exception:
             logger.debug("[GoogleChat] cleanup in on_processing_complete failed", exc_info=True)
 
     # -- attachments ---------------------------------------------------------
-    async def _consume_typing_card_with_text(self, chat_id: str, text: str) -> Optional[SendResult]:
+    async def _consume_typing_card_with_text(
+        self, chat_id: str, text: str, thread_id: Optional[str] = None,
+    ) -> Optional[SendResult]:
         """Patch the tracked typing card with ``text`` (no tombstone); None when there is no
         real card (caller creates a message) — the SENTINEL stays so ``_keep_typing`` doesn't
         post a fresh card during a subsequent attachment send. Raises transient HttpErrors."""
-        current = self._typing_messages.get(chat_id)
+        typing_key = (chat_id, thread_id)
+        current = self._typing_messages.get(typing_key)
         if not current or current == _TYPING_CONSUMED_SENTINEL:
             return None
-        self._typing_messages.pop(chat_id, None)
+        self._typing_messages.pop(typing_key, None)
         try:
-            result = await self._patch_message(current, {"text": text})
-            self._typing_messages[chat_id] = _TYPING_CONSUMED_SENTINEL
+            result = await self._patch_message(
+                current, {"text": text}, root_space=chat_id if not thread_id else None)
+            self._typing_messages[typing_key] = _TYPING_CONSUMED_SENTINEL
             return result
         except HttpError as exc:
             if _http_status(exc) == 404:
@@ -1416,7 +1541,7 @@ class GoogleChatAdapter(BasePlatformAdapter):
         thread_id = self._resolve_thread_id(reply_to, metadata, chat_id=chat_id)
         text = "\n".join(([caption] if caption else []) + [image_url])
         try:
-            patched = await self._consume_typing_card_with_text(chat_id, text)
+            patched = await self._consume_typing_card_with_text(chat_id, text, thread_id)
             if patched is not None:
                 return patched
             return await self._create_message(chat_id, _thread_body(text, thread_id))
@@ -1539,7 +1664,7 @@ class GoogleChatAdapter(BasePlatformAdapter):
         if chat_api is None:
             return await self._post_attachment_fallback(chat_id, path, filename, caption, thread_id)
         try:
-            await self._consume_typing_card_with_text(chat_id, caption or " ")
+            await self._consume_typing_card_with_text(chat_id, caption or " ", thread_id)
         except Exception as exc:
             logger.debug("[GoogleChat] _send_file pre-patch typing-card failed", exc_info=not _proxy_error(exc))
 
@@ -1640,9 +1765,17 @@ def _is_connected(config: PlatformConfig) -> bool:
 _ENV_SEED_KEYS = (  # (env var, extra key, conv) for seed_extra_from_env
     ("GOOGLE_CHAT_HTTP_EVENTS_AUDIENCE", "http_events_audience", None),
     ("GOOGLE_CHAT_HTTP_EVENTS_SERVICE_ACCOUNT_EMAIL", "http_events_service_account_email", None),
-    ("GOOGLE_CHAT_MAX_MESSAGES", "max_messages", None), ("GOOGLE_CHAT_MAX_BYTES", "max_bytes", None),
-    ("GOOGLE_CHAT_BOOTSTRAP_SPACES", "bootstrap_spaces", None), ("GOOGLE_CHAT_DEBUG_RAW", "debug_raw", None),
+    # dm_policy, group_policy, require_mention, bot_user, and http_events_app_principal
+    # are YAML keys under platforms.google_chat.extra. They are not seeded from the
+    # environment, because that update overwrites a configured YAML value. The adapter
+    # still reads those env vars when the YAML key is absent.
+    ("GOOGLE_CHAT_MAX_MESSAGES", "max_messages", None),
+    ("GOOGLE_CHAT_MAX_BYTES", "max_bytes", None),
+    ("GOOGLE_CHAT_BOOTSTRAP_SPACES", "bootstrap_spaces", None),
+    ("GOOGLE_CHAT_DEBUG_RAW", "debug_raw", None),
 )
+
+
 
 
 def _env_enablement() -> Optional[dict[str, Any]]:
@@ -1724,6 +1857,20 @@ def interactive_setup() -> None:
 _GCHAT_CHAT_ID_RE = re.compile(r"^(?:spaces|users)/[A-Za-z0-9_-]+$")
 _GCHAT_THREAD_ID_RE = re.compile(r"^spaces/[A-Za-z0-9_-]+/threads/[A-Za-z0-9_-]+$")
 
+
+def _parse_google_chat_target(ref: str) -> tuple[str, str | None] | None:
+    """Accept a Chat resource, or a space paired with a thread in that space."""
+    ref = ref.strip()
+    if _GCHAT_CHAT_ID_RE.fullmatch(ref):
+        return ref, None
+    if _GCHAT_THREAD_ID_RE.fullmatch(ref):
+        return ref.split("/threads/", 1)[0], ref
+    chat, sep, thread = ref.partition(":")
+    if sep and _GCHAT_CHAT_ID_RE.fullmatch(chat) and _GCHAT_THREAD_ID_RE.fullmatch(thread):
+        if thread.startswith(chat + "/threads/"):
+            return chat, thread
+    return None
+
 # Detail suffixes for ``_standalone_error`` keyed by ``_SACredentialError.kind``.
 _STANDALONE_SA_ERRORS = {
     "inline_invalid": "inline SA JSON is invalid: {exc}",
@@ -1752,13 +1899,15 @@ async def _standalone_send(
     if not _GCHAT_CHAT_ID_RE.match(chat_id):
         return _standalone_error(
             f"chat_id {chat_id!r} must match 'spaces/<id>' or 'users/<id>' with only [A-Za-z0-9_-] in the id")
-    if thread_id is not None and not _GCHAT_THREAD_ID_RE.match(thread_id):
+    if thread_id is not None and (not _GCHAT_THREAD_ID_RE.fullmatch(thread_id)
+                                  or not thread_id.startswith(chat_id + "/threads/")):
         return _standalone_error(f"thread_id {thread_id!r} must match 'spaces/<id>/threads/<id>'")
     extra = getattr(pconfig, "extra", {}) or {}
     sa_value = (
         extra.get("service_account_json") or _get_scoped_secret("GOOGLE_CHAT_SERVICE_ACCOUNT_JSON")
         or _get_scoped_secret("GOOGLE_APPLICATION_CREDENTIALS")
     )
+    _load_google_modules()
     if service_account is None:
         return _standalone_error("google-auth not installed")
     try:
@@ -1790,11 +1939,20 @@ async def _standalone_send(
             async with session.post(
                 f"https://chat.googleapis.com/v1/{chat_id}/messages", json=_thread_body(message, thread_id),
                 headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                **({"params": {"messageReplyOption": "REPLY_MESSAGE_OR_FAIL"}} if thread_id else {}),
             ) as resp:
                 if resp.status >= 400:
                     return _standalone_error(f"API returned {resp.status}: {(await resp.text())[:300]}")
                 payload = await resp.json()
-        return {"success": True, "message_id": payload.get("name")}
+        result = {"success": True, "message_id": payload.get("name"),
+                  "thread_id": (payload.get("thread") or {}).get("name")}
+        try:
+            result["context_recorded"] = profile_thread_context_store().record(
+                chat_id, _thread_body(message, thread_id), payload)
+        except Exception as exc:
+            result.update(context_recorded=False, context_error=str(exc))
+            logger.warning("[GoogleChat] accepted standalone message but thread context persistence failed", exc_info=True)
+        return result
     except Exception as e:
         logger.debug("Google Chat standalone send raised", exc_info=not (shown := describe_proxy_error(e, env_proxy_for_redaction("https://chat.googleapis.com", trust_env=gateway_trust_env()))))
         return send_error(f"Google Chat standalone send failed: {shown or e}")  # the text may echo the proxy URL
@@ -1818,6 +1976,8 @@ def register(ctx) -> None:
         env_enablement_fn=_env_enablement,
         cron_deliver_env_var="GOOGLE_CHAT_HOME_CHANNEL",
         standalone_sender_fn=_standalone_send,
+        parse_target_ref_fn=_parse_google_chat_target,
+        target_ref_syntax_fn=_parse_google_chat_target,
         allowed_users_env="GOOGLE_CHAT_ALLOWED_USERS",
         allow_all_env="GOOGLE_CHAT_ALLOW_ALL_USERS",
         # Chat caps text at 4096; margin for typing-marker patches and edit overhead.

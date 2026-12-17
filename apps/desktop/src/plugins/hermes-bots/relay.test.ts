@@ -310,7 +310,8 @@ describe('push-notified drain (#93091)', () => {
     expect(hostMock.onEvent).toHaveBeenCalledWith('bot_relay.outbox.pending', expect.any(Function))
 
     stopBotRelay()
-    expect(unsubscribe).toHaveBeenCalledTimes(1)
+    // Both subscriptions (outbox push and gateway.ready) are disposed.
+    expect(unsubscribe).toHaveBeenCalledTimes(2)
 
     // An older shell has no event door at all; the relay still starts.
     hostMock.onEvent = undefined
@@ -394,11 +395,16 @@ describe('relay-route socket retention (#93594)', () => {
     // route, since each profile home holds its own roster; the local source is never polled.
     // Two profiles of one connection are not peers: no profiles.list, nothing pinned.
     expect(calls).toEqual([
-      { connectionId: 'remote-primary', method: 'bot_relay.roster.sync', params: { agents: [] }, route: route('remote-primary', { primary: true }) },
       {
         connectionId: 'remote-primary',
         method: 'bot_relay.roster.sync',
-        params: { agents: [] },
+        params: { agents: [], relay_id: expect.any(String) },
+        route: route('remote-primary', { primary: true })
+      },
+      {
+        connectionId: 'remote-primary',
+        method: 'bot_relay.roster.sync',
+        params: { agents: [], relay_id: expect.any(String) },
         route: route('remote-primary', { primary: true, profile: 'research' })
       }
     ])
@@ -817,7 +823,11 @@ describe('the roster loop pushes the OTHER connections’ agents', () => {
     await vi.advanceTimersByTimeAsync(0)
 
     expect(calls).toEqual([
-      expect.objectContaining({ connectionId: 'a', method: 'bot_relay.roster.sync', params: { agents: [] } })
+      expect.objectContaining({
+        connectionId: 'a',
+        method: 'bot_relay.roster.sync',
+        params: expect.objectContaining({ agents: [] })
+      })
     ])
 
     await vi.advanceTimersByTimeAsync(60_000)
@@ -840,7 +850,11 @@ describe('the roster loop pushes the OTHER connections’ agents', () => {
     hostMock.profileRoutes = vi.fn(async () => [route('a')])
     await vi.advanceTimersByTimeAsync(60_000)
     expect(calls).toEqual([
-      expect.objectContaining({ connectionId: 'a', method: 'bot_relay.roster.sync', params: { agents: [] } })
+      expect.objectContaining({
+        connectionId: 'a',
+        method: 'bot_relay.roster.sync',
+        params: expect.objectContaining({ agents: [] })
+      })
     ])
 
     stopBotRelay()
@@ -1134,6 +1148,175 @@ describe('the drain loop wires drain → deliver → reply', () => {
   })
 })
 
+describe('one Desktop relays per gateway', () => {
+  it('names itself with one persistent relay id on every roster sync and drain', async () => {
+    // Two Desktops rewrote the same gateway's roster in their own connection
+    // ids. The gateway leases each gateway to one relay id; a Desktop that
+    // sends none, or a new one per launch, cannot hold or keep that lease.
+    const calls = respondWith(() => ({}))
+
+    for (let launch = 0; launch < 2; launch += 1) {
+      const { startBotRelay, stopBotRelay } = await loadRelay()
+
+      startBotRelay()
+      await pushAndSettle()
+      stopBotRelay()
+    }
+
+    const leased = calls.filter(call => ['bot_relay.outbox.drain', 'bot_relay.roster.sync'].includes(call.method))
+    const ids = new Set(leased.map(call => call.params.relay_id))
+
+    expect(new Set(leased.map(call => call.method)).size).toBe(2)
+    expect(ids.size).toBe(1)
+    expect([...ids][0]).toEqual(expect.any(String))
+    expect([...ids][0]).not.toBe('')
+  })
+})
+
+describe('a gateway that predates the relay lease keeps relaying', () => {
+  // A gateway error as the shell surfaces it: the frame's message and code
+  // (shared/src/json-rpc-channel.ts::jsonRpcErrorFromFrame).
+  const gatewayError = (frame: { code: number; data?: unknown; message: string }) =>
+    Object.assign(new Error(frame.message), { code: frame.code, data: frame.data })
+
+  // The frame exactly as the unchanged v0.22.2 gateway answers it
+  // (tui_gateway/contracts/registry.py::validate_params, extra="forbid").
+  const v0222Rejection = (method: string) =>
+    gatewayError({
+      code: 4000,
+      message:
+        `invalid params for ${method}: relay_id: Extra inputs are not permitted — the client and the Hermes ` +
+        'backend are out of sync (different versions); run `hermes update` and restart both'
+    })
+
+  const leasedMethods = ['bot_relay.outbox.drain', 'bot_relay.roster.sync']
+
+  it('retries a v0.22.2 gateway without relay_id, delivers its mail, and remembers the retry', async () => {
+    const envelope = { id: 'env-1', message: 'status?', target_connection: 'b', target_profile: 'ops' }
+    let pending = [envelope]
+
+    const calls = respondWith(call => {
+      if (call.connectionId === 'a' && leasedMethods.includes(call.method) && 'relay_id' in call.params) {
+        throw v0222Rejection(call.method)
+      }
+
+      if (call.method === 'bot_relay.outbox.drain') {
+        const envelopes = call.connectionId === 'a' ? pending : []
+        pending = []
+
+        return { envelopes }
+      }
+
+      return call.method === 'bot_relay.deliver'
+        ? { status: 'settled', delivery_id: envelope.id, admission_id: 'admission-1', reply: 'all green' }
+        : {}
+    })
+
+    const { startBotRelay, stopBotRelay } = await loadRelay()
+
+    startBotRelay()
+    await pushAndSettle()
+    await vi.advanceTimersByTimeAsync(60_000)
+    await pushAndSettle()
+
+    const leased = calls.filter(call => leasedMethods.includes(call.method))
+
+    const shape = (connectionId: string, method: string) =>
+      leased
+        .filter(call => call.connectionId === connectionId && call.method === method)
+        .map(call => ('relay_id' in call.params ? 'with-id' : 'without-id'))
+
+    // One rejected probe for the gateway, then both loops ask it without the id.
+    expect([...shape('a', 'bot_relay.roster.sync'), ...shape('a', 'bot_relay.outbox.drain')]).toEqual([
+      'with-id',
+      'without-id',
+      'without-id',
+      'without-id',
+      'without-id'
+    ])
+    // The lease-aware gateway is never downgraded by its legacy peer.
+    expect(new Set([...shape('b', 'bot_relay.roster.sync'), ...shape('b', 'bot_relay.outbox.drain')])).toEqual(
+      new Set(['with-id'])
+    )
+    expect(calls.find(call => call.method === 'bot_relay.reply')).toMatchObject({
+      connectionId: 'a',
+      params: { id: 'env-1', reply: 'all green' }
+    })
+
+    stopBotRelay()
+  })
+
+  it('probes with relay_id again once an upgraded gateway reconnects', async () => {
+    let upgraded = false
+
+    const calls = respondWith(call => {
+      if (!upgraded && call.connectionId === 'a' && leasedMethods.includes(call.method) && 'relay_id' in call.params) {
+        throw v0222Rejection(call.method)
+      }
+
+      return call.method === 'bot_relay.outbox.drain' ? { envelopes: [] } : {}
+    })
+
+    const { startBotRelay, stopBotRelay } = await loadRelay()
+
+    startBotRelay()
+    await vi.advanceTimersByTimeAsync(0)
+
+    const rosterToA = () =>
+      calls
+        .filter(call => call.connectionId === 'a' && call.method === 'bot_relay.roster.sync')
+        .map(call => ('relay_id' in call.params ? 'with-id' : 'without-id'))
+
+    expect(rosterToA()).toEqual(['with-id', 'without-id'])
+
+    // The gateway upgrades; its new socket opens with gateway.ready.
+    upgraded = true
+
+    const ready = (hostMock.onEvent as ReturnType<typeof vi.fn>).mock.calls.find(
+      ([type]) => type === 'gateway.ready'
+    )?.[1] as ((event: { connectionId?: string }) => void) | undefined
+
+    ready?.({ connectionId: 'a' })
+    await vi.advanceTimersByTimeAsync(60_000)
+
+    expect(rosterToA()).toEqual(['with-id', 'without-id', 'with-id'])
+
+    stopBotRelay()
+  })
+
+  it.each([
+    [
+      'lease contention',
+      { code: 4095, data: { reason: 'relay_not_owner' }, message: 'relay lease held by desktop-B' }
+    ],
+    [
+      'a refused relay id',
+      { code: 4000, message: 'relay_id must be at most 128 ASCII letters, digits, underscores or hyphens' }
+    ]
+  ])('never drops relay_id after %s', async (_label, frame) => {
+    const calls = respondWith(call => {
+      if (call.connectionId === 'a' && leasedMethods.includes(call.method)) {
+        throw gatewayError(frame)
+      }
+
+      return call.method === 'bot_relay.outbox.drain' ? { envelopes: [] } : {}
+    })
+
+    const { startBotRelay, stopBotRelay } = await loadRelay()
+
+    startBotRelay()
+    await pushAndSettle()
+    await vi.advanceTimersByTimeAsync(60_000)
+
+    const toA = calls.filter(call => call.connectionId === 'a' && leasedMethods.includes(call.method))
+
+    expect(toA.length).toBeGreaterThan(2)
+    expect(toA.every(call => typeof call.params.relay_id === 'string' && call.params.relay_id !== '')).toBe(true)
+
+    stopBotRelay()
+  })
+})
+
 describe('stop halts both loops', () => {
   it('leaves no timer able to reach the gateway after teardown', async () => {
     const calls = respondWith(() => ({ envelopes: [] }))
@@ -1213,7 +1396,9 @@ describe('the roster loop forgets a machine that left', () => {
     await vi.advanceTimersByTimeAsync(60_000)
 
     const syncs = calls.filter(call => call.method === 'bot_relay.roster.sync')
-    expect(syncs).toEqual([expect.objectContaining({ connectionId: 'a', params: { agents: [] } })])
+    expect(syncs).toEqual([
+      expect.objectContaining({ connectionId: 'a', params: expect.objectContaining({ agents: [] }) })
+    ])
 
     // Once, not on every tick.
     calls.length = 0
@@ -1266,7 +1451,7 @@ describe('the roster loop forgets a machine that left', () => {
     clearFails = false
     await vi.advanceTimersByTimeAsync(60_000)
     expect(calls.filter(call => call.method === 'bot_relay.roster.sync')).toEqual([
-      expect.objectContaining({ connectionId: 'a', params: { agents: [] } })
+      expect.objectContaining({ connectionId: 'a', params: expect.objectContaining({ agents: [] }) })
     ])
 
     // And once it lands it is spent, exactly as before.

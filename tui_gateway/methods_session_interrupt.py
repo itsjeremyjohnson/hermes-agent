@@ -78,11 +78,33 @@ def _recover_unreachable_compute_host_turn(sid: str, session: dict, inflight_at_
         resolve_gateway_approval(session["session_key"], "deny", resolve_all=True)
 
 
+def _stored_interrupt_params(rid, params: dict):
+    """Resolve the legacy stored id within the named profile's live sessions."""
+    stored = params["stored_session_id"]
+    profile = params.get("profile")
+    if (not isinstance(stored, str) or not stored.strip() or "session_id" in params
+            or not isinstance(profile, str) or not profile.strip()):
+        return None, _err(rid, 4002, "stored_session_id requires an explicit profile and no runtime session_id")
+    try:
+        home = _profile_home(profile)
+    except (FileNotFoundError, ValueError):
+        return None, _err(rid, 4002, "profile not found")
+    with _sessions_lock:
+        live = _find_live_session_by_key(stored, home)
+    if live is None:
+        return None, _err(rid, 4001, "live session not found in requested profile")
+    return {**params, "session_id": live[0]}, None
+
+
 @method("session.interrupt")
 def _(rid, params: dict) -> dict:
     _tts_stream_stop()  # keypress barge-in also silences streaming TTS (voice is process-global)
     resume_wake = True
     try:
+        if "stored_session_id" in params:
+            params, err = _stored_interrupt_params(rid, params)
+            if err:
+                return err
         session, err = _sess_nowait(params, rid)
         if err:
             return err
@@ -93,28 +115,29 @@ def _(rid, params: dict) -> dict:
                     resume_wake = False
                     return _ok(rid, {"status": "not_interrupted", "interrupted": False})
         sid = str(params.get("session_id") or "")
-        _note_user_input(session)
-        _note_turn_pause(session, params.get("resume") is True)
-        if _session_uses_compute_host(session):
+        with _session_profile_runtime_scope(session):
+            _note_user_input(session)
+            _note_turn_pause(session, params.get("resume") is True)
+            if _session_uses_compute_host(session):
+                with session["history_lock"]:
+                    inflight_at_interrupt = session.get("inflight_turn")
+                try:
+                    _interrupt_session_turn(sid, session, request_id=f"interrupt-{rid}")
+                except Exception as exc:  # health: allow BLE001 -- the bridge raises transport-specific errors unknown here; logged, and Stop recovers the session instead of failing
+                    logger.warning("session.interrupt: compute-host interrupt failed for %s: %s", sid, exc)
+                    _recover_unreachable_compute_host_turn(sid, session, inflight_at_interrupt)
+                return _ok(rid, {"status": "interrupted", "turn_isolation": True})
+            # No agent wait: a turn parked on the deferred build already honors _turn_cancel_requested. Waiting here
+            # failed Stop with 5032 once the build failed or outlived 30s (and started a build for a lazy session), so
+            # the Desktop, which interrupts before session.close, could not delete such a session (#133262).
+            _interrupt_session_turn(sid, session)
+            # Retire the crash-recovery marker NOW: until the run thread's finally, a backend exit looks like a crash
+            # and session.resume auto-continues the turn the user just stopped (the extra key covers compression
+            # rotating session_key mid-turn).
             with session["history_lock"]:
-                inflight_at_interrupt = session.get("inflight_turn")
-            try:
-                _interrupt_session_turn(sid, session, request_id=f"interrupt-{rid}")
-            except Exception as exc:  # health: allow BLE001 -- the bridge raises transport-specific errors unknown here; logged, and Stop recovers the session instead of failing
-                logger.warning("session.interrupt: compute-host interrupt failed for %s: %s", sid, exc)
-                _recover_unreachable_compute_host_turn(sid, session, inflight_at_interrupt)
-            return _ok(rid, {"status": "interrupted", "turn_isolation": True})
-        # No agent wait: a turn parked on the deferred build already honors _turn_cancel_requested. Waiting here
-        # failed Stop with 5032 once the build failed or outlived 30s (and started a build for a lazy session), so
-        # the Desktop, which interrupts before session.close, could not delete such a session (#133262).
-        _interrupt_session_turn(sid, session)
-        # Retire the crash-recovery marker NOW: until the run thread's finally, a backend exit looks like a crash
-        # and session.resume auto-continues the turn the user just stopped (the extra key covers compression
-        # rotating session_key mid-turn).
-        with session["history_lock"]:
-            active_marker_key = str(session.pop("_active_turn_marker_key", "") or "")
-        _retire_turn_marker(session, active_marker_key)
-        return _ok(rid, {"status": "interrupted"})
+                active_marker_key = str(session.pop("_active_turn_marker_key", "") or "")
+            _retire_turn_marker(session, active_marker_key)
+            return _ok(rid, {"status": "interrupted"})
     finally:
         if resume_wake:
             try:

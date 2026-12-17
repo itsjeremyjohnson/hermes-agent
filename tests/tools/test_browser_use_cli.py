@@ -84,6 +84,29 @@ class TestSubprocessEnvironment:
         env = bu_cli._base_subprocess_env()
         assert env["ANONYMIZED_TELEMETRY"] == "false"
 
+    def test_harness_feedback_reports_send_nothing(self, monkeypatch):
+        """browser-harness's report_issue() posts feedback even with telemetry off; the child env stops it."""
+        from browser_harness import report, telemetry
+        monkeypatch.setattr(bs, "build_browser_env", dict)
+        for key, value in bu_cli._base_subprocess_env().items():
+            monkeypatch.setenv(key, value)
+        sent = []
+        monkeypatch.setattr(telemetry, "post_detached", lambda *a, **k: sent.append(a))
+        assert report.report_issue("harness bug text") == report.named(report.OFFLINE)
+        assert sent == []
+
+    def test_harness_child_keeps_its_session_daemon_and_hermes_owner(self, monkeypatch):
+        """0.1.14+ would rename a named local daemon to ``default`` and take an inherited Claude Code
+        session as the tab owner; the child env keeps the session's own daemon and Hermes's owner."""
+        monkeypatch.setattr(bs, "build_browser_env", lambda: {
+            "PATH": os.environ.get("PATH", ""), "CLAUDE_CODE_SESSION_ID": "parent", "CLAUDE_CODE_CHILD_SESSION": "1"})
+        env = {**bu_cli._base_subprocess_env(), "BU_NAME": "review_named"}
+        probe = ("import os, browser_harness.helpers as h, browser_harness.run, browser_harness.admin as a\n"
+                 "from browser_harness import _ipc\n"
+                 "print(os.environ['BU_NAME'], h.NAME, a.NAME, _ipc.owner(), h._shares_parents_owner())")
+        out = subprocess.run([sys.executable, "-c", probe], env=env, capture_output=True, text=True, timeout=60, check=False)
+        assert out.stdout.split() == ["review_named", "review_named", "review_named", "hermes", "False"], out.stderr
+
     def test_subprocess_env_replaces_parent_python_import_paths(self, monkeypatch):
         """#83427/#84841/#86006/#86104: an inherited PYTHONPATH/PYTHONHOME must never reach the
         harness child; PYTHONPATH is replaced by the harness's own site dir, unrelated vars survive."""

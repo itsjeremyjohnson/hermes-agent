@@ -29,8 +29,13 @@ def test_config_check_and_migrate_agree_on_stale_platform_toolsets(tmp_path, mon
     stale = _write_home(
         tmp_path / "stale",
         "platform_toolsets:\n"
-        "  cli: [hermes-cli, messaging, linear, mcp-linear, mcp-portable, mcp-ghost, ghost]\n"
+        "  cli: [hermes-cli, messaging, linear, mcp-linear, mcp-portable, mcp-ghost, ghost,\n"
+        "        skills-readonly, empty-readonly, skills-readonyl, malformed-readonly]\n"
         "  teams: [hermes-teams]\n"
+        "custom_toolsets:\n"
+        "  skills-readonly: [skills_list, skill_view]\n"
+        "  empty-readonly: []\n"
+        "  malformed-readonly: read_file\n"
         "mcp_servers:\n"
         "  linear:\n"
         "    command: linear-mcp\n"
@@ -42,9 +47,12 @@ def test_config_check_and_migrate_agree_on_stale_platform_toolsets(tmp_path, mon
     # A malformed mcp_servers section must not crash the check.
     clean = _write_home(tmp_path / "clean", "platform_toolsets:\n  cli: [hermes-cli]\nmcp_servers: [a]\n")
 
-    for home, expected in ((stale, {"messaging", "ghost", "mcp-ghost"}), (clean, set()), (stale, {"messaging", "ghost", "mcp-ghost"})):
+    stale_names = {"messaging", "ghost", "mcp-ghost", "skills-readonyl", "malformed-readonly"}
+    checked_names = stale_names | {"linear", "mcp-linear", "mcp-portable", "hermes-teams",
+                                   "skills-readonly", "empty-readonly"}
+    for home, expected in ((stale, stale_names), (clean, set()), (stale, stale_names)):
         output = _check(home, monkeypatch, capsys)
-        for name in ("messaging", "ghost", "mcp-ghost", "linear", "mcp-linear", "mcp-portable", "hermes-teams"):
+        for name in sorted(checked_names):
             assert (f"unknown toolset '{name}'" in output) is (name in expected), (home.name, name)
 
         results = {"warnings": []}

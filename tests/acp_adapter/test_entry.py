@@ -16,6 +16,7 @@ def test_main_enables_unstable_protocol(monkeypatch):
         calls["kwargs"] = kwargs
 
     monkeypatch.setattr(entry, "_setup_logging", lambda: None)
+    monkeypatch.setattr(entry, "_require_stdio_streams", lambda: None)  # pytest's fd capture is a regular file
     monkeypatch.setattr(entry, "_load_env", lambda: None)
     monkeypatch.setattr(acp, "run_agent", fake_run_agent)
 
@@ -31,6 +32,7 @@ def test_main_skips_configured_mcp_discovery_when_requested(monkeypatch):
         pass
 
     monkeypatch.setattr(entry, "_setup_logging", lambda: None)
+    monkeypatch.setattr(entry, "_require_stdio_streams", lambda: None)  # pytest's fd capture is a regular file
     monkeypatch.setattr(entry, "_load_env", lambda: None)
     monkeypatch.setenv("HERMES_ACP_SKIP_CONFIGURED_MCP", "1")
     monkeypatch.setattr(

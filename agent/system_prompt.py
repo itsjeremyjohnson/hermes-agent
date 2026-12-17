@@ -385,12 +385,15 @@ def _bot_mode_parts(agent: Any) -> list[str]:
                 _store = agent_interface(agent)
                 _title = str((_store.sessions.get_title(_sid) if _store is not None
                               else _sdb.get_session_title(_sid)) or "").strip()
-        _bot_section = get_bot_mode_protocol_section(_agent_home(agent)) if _title == BOT_CHAT_TITLE else None
+        _manager = getattr(agent, "_bot_mode_manager", False) is True
+        _bot_section = get_bot_mode_protocol_section(
+            _agent_home(agent), manager=_manager
+        ) if _title == BOT_CHAT_TITLE else None
         if _bot_section:
             parts.append(_bot_section)
             # Capability epoch lets the restore path rebuild ONCE per
             # user-initiated capability change in an eternal session.
-            parts.append(epoch_line(_agent_home(agent)))
+            parts.append(epoch_line(_agent_home(agent), manager=_manager))
             agent._bot_chat_timeless_prompt = True
     except Exception:
         pass

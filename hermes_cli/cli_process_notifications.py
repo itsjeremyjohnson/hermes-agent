@@ -5,6 +5,12 @@ class CLIProcessNotificationsMixin:
     def _owns_process_notification(self, event: dict) -> bool:
         """Whether this session owns a delegation event (pre-compression keys resolve to their continuation; fail closed)."""
         event_key = str(event.get("session_key") or "")
+        if event.get("type", "completion") == "completion" and event.get("session_id"):
+            from terminal_backends.process_registry import process_registry
+
+            process = process_registry.get(event["session_id"])
+            if process is not None and process.parent_session_id:
+                event_key = process.parent_session_id
         current_key = str(getattr(self, "session_id", "") or "")
         if not event_key or not current_key:
             return False
@@ -12,12 +18,16 @@ class CLIProcessNotificationsMixin:
             return True
         try:
             session_db = getattr(self, "_session_db", None)
-            resolved_key = (
-                session_db.resolve_resume_session_id(event_key) if session_db is not None else event_key
-            ) or event_key
+            persistence = getattr(getattr(self, "agent", None), "persistence", None)
+            if persistence is not None:
+                resolved_key = persistence.lineage.resolve_resume_target(event_key)
+            elif session_db is not None:
+                resolved_key = session_db.resolve_resume_session_id(event_key)
+            else:
+                resolved_key = None
         except Exception:
             resolved_key = event_key
-        return str(resolved_key) == current_key
+        return str(resolved_key or event_key) == current_key
 
     def _background_notifications_suppressed(self) -> bool:
         """Whether ``display.background_process_notifications`` is ``off`` for this CLI session.

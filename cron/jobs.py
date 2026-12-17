@@ -39,6 +39,7 @@ from cron.jobs_tristate import normalize_catch_up as _normalize_catch_up, normal
 from cron.jobs_model_pin import _main_model_pin
 from cron.jobs_normalize import (
     _normalize_base_url, _normalize_context_from, _normalize_failure_deliver, _normalize_job_optional_text,
+    normalize_script_limit,
 )
 from cron import jobs_time
 from cron.scheduler_ownership import _claim_owner_is_dead
@@ -1214,6 +1215,13 @@ def compute_next_run(
     # Recurring kinds anchor on last_run_at so a restart doesn't re-anchor the schedule.
     base_time = (_parse_aware(last_run_at) if last_run_at else None) or now
     if kind == "interval":
+        if "anchor_ms" in schedule:
+            from cron.interval_schedule import next_run
+            try:
+                return next_run(schedule, base_time)
+            except (ValueError, OverflowError):
+                logger.warning("Failed to compute next run for an invalid anchored interval")
+                return None
         minutes = schedule.get("minutes")
         if minutes is None:
             return None
@@ -1441,6 +1449,11 @@ def load_jobs() -> list[dict[str, Any]]:
         jobs = [j for j in jobs if isinstance(j, dict)]
         repair = repair or "non-object entries dropped"
     for job in jobs:
+        schedule = job.get("schedule")
+        if isinstance(schedule, dict) and "timezone" in schedule:
+            # Older versions nested the IANA pin inside its cron schedule.
+            job.setdefault("timezone", schedule.pop("timezone"))
+            repair = repair or "legacy schedule timezone migrated"
         # A hand-edited "completed" that is not a non-negative int (null, "2", 1.0, -5, Infinity)
         # would crash every counter reader (None += 1, "2" + 1), render as "None/3" / "2.0/3", or
         # grant extra runs; normalize it once here so readers can trust a non-negative int.
@@ -1737,6 +1750,9 @@ _CREATE_FIELD_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
     "context_from": _normalize_context_from,
     "failure_deliver": _normalize_failure_deliver,
     "interpreter": _normalize_job_optional_text,
+    "script_timeout_seconds": lambda value: normalize_script_limit(value, "script_timeout_seconds"),
+    "script_max_output_bytes": lambda value: normalize_script_limit(value, "script_max_output_bytes"),
+    "failure_alert_cooldown_seconds": lambda value: normalize_script_limit(value, "failure_alert_cooldown_seconds"),
     "timezone": jobs_time.normalize_timezone,
     "grace_minutes": jobs_time.normalize_grace_minutes,
     "catch_up": _normalize_catch_up,
@@ -1749,6 +1765,9 @@ _UPDATE_FIELD_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
     "monitor_script": _normalize_job_optional_text,
     "monitor_url": _normalize_job_optional_text,
     "interpreter": _normalize_job_optional_text,
+    "script_timeout_seconds": lambda value: normalize_script_limit(value, "script_timeout_seconds"),
+    "script_max_output_bytes": lambda value: normalize_script_limit(value, "script_max_output_bytes"),
+    "failure_alert_cooldown_seconds": lambda value: normalize_script_limit(value, "failure_alert_cooldown_seconds"),
     "reasoning_effort": _normalize_reasoning_effort,
     # ``0`` is a real grace value (never catch up), so this normalizer must never use an
     # ``in {None, "", False}`` test — ``0 == False`` would silently clear it.
@@ -1808,9 +1827,15 @@ def create_job(
     paused_reason: Optional[str] = None,
     pinned: bool = False,
     interpreter: Optional[str] = None,
+    script_timeout_seconds: Optional[int] = None,
+    script_max_output_bytes: Optional[int] = None,
+    failure_alert_cooldown_seconds: Optional[int] = None,
     timezone: Optional[str] = None,
     grace_minutes: Optional[int] = None,
     wrap_response: Optional[bool] = None,
+    schedule_error_policy: Optional[str] = None,
+    schedule_auto_disable_profile: Optional[str] = None,
+    schedule_anchor_ms: Optional[int] = None,
     _paused_draft: Optional[dict[str, str]] = None,
 ) -> dict[str, Any]:
     """Create a new cron job and return the stored record.
@@ -1827,6 +1852,15 @@ def create_job(
     (0 = never catch up). wrap_response: None inherits cron.wrap_response, a bool overrides it."""
     validate_pause_options(paused, paused_reason)
     parsed_schedule = parse_schedule(schedule, timezone=jobs_time.normalize_timezone(timezone))
+    if schedule_error_policy is not None:
+        parsed_schedule["error_policy"] = schedule_error_policy
+    if schedule_auto_disable_profile is not None:
+        parsed_schedule["auto_disable_profile"] = schedule_auto_disable_profile
+    if schedule_anchor_ms is not None:
+        from cron.interval_schedule import validate
+
+        parsed_schedule["anchor_ms"] = schedule_anchor_ms
+        validate(parsed_schedule)
     # Normalize repeat: treat 0 or negative values as None (infinite). String forms
     # ('forever'/'once'/numeric) coerce via normalize_repeat_value — the shared chokepoint with update paths
     # (#66824/#64520/#7142/#71987/#95706).
@@ -1909,6 +1943,9 @@ def create_job(
     for key, value in (
         ("attach_to_session", normalized_attach), ("reasoning_effort", normalized_reasoning_effort),
         ("failure_deliver", f["failure_deliver"]), ("interpreter", f["interpreter"]),
+        ("script_timeout_seconds", f["script_timeout_seconds"]),
+        ("script_max_output_bytes", f["script_max_output_bytes"]),
+        ("failure_alert_cooldown_seconds", f["failure_alert_cooldown_seconds"]),
         ("timezone", f["timezone"]), ("grace_minutes", f["grace_minutes"]),
         ("catch_up", f["catch_up"]), ("wrap_response", f["wrap_response"]),
         ("paused_draft", _paused_draft),
@@ -1916,6 +1953,9 @@ def create_job(
         if value is not None:
             job[key] = value
 
+    from cron.error_policy import validate
+
+    validate(job)
     with _jobs_lock():
         save_jobs(load_jobs() + [job])
     return job
@@ -2138,6 +2178,11 @@ def update_job(job_id: str, updates: dict[str, Any]) -> Optional[dict[str, Any]]
             updated.pop("pending_slot", None)
         _fill_missing_next_run(updated)
         _reject_terminal_activation(job, updated, job_id)
+        from cron.error_policy import validate
+
+        if {"schedule", "timezone", "no_agent", "script"}.intersection(updates):
+            validate(updated)
+            updated.pop("error_next_run_at", None)
         jobs[i] = updated
         save_jobs(jobs)
         return _normalize_job_record(updated)
@@ -2385,6 +2430,58 @@ def note_fire_forward_failure(job_id: str, detail: str) -> bool:
     return _with_job(job_id, apply, False)
 
 
+def reserve_failure_alert(
+    job_id: str, *, expected_fire_owner: Optional[str], queue_execution_id: Optional[str] = None,
+    request_id: Optional[str] = None,
+) -> bool:
+    """Durably reserve this job's next failure alert before the transport sees it."""
+    def reserve(records, _index, job):
+        claim = job.get("fire_claim")
+        owner = claim.get("by") if isinstance(claim, dict) else None
+        if owner != expected_fire_owner:
+            return False
+        limit = normalize_script_limit(job.get("failure_alert_cooldown_seconds"), "failure_alert_cooldown_seconds")
+        if limit is None:
+            return True
+        prior = job.get("failure_alert_state")
+        state = dict(prior) if isinstance(prior, dict) else {}
+        # Re-entering the same durable queue insertion is safe: enqueue
+        # fences it by execution ID. A direct send has no such replay grant.
+        if queue_execution_id is not None and state.get("queue_execution_id") == queue_execution_id:
+            return True
+        now = _hermes_now()
+        last = _parse_aware(state.get("requested_at"))
+        elapsed = _elapsed_seconds(now, last) if last is not None else None
+        reserved = not (state.get("cooldown_active", True) and elapsed is not None and 0 <= elapsed < limit)
+        state.update(checked_at=now.isoformat(), outcome="requested" if reserved else "suppressed_cooldown")
+        if reserved:
+            state.update(requested_at=now.isoformat(), cooldown_active=True, queue_execution_id=queue_execution_id,
+                         request_id=request_id or queue_execution_id, request_outcome="requested")
+        job["failure_alert_state"] = state
+        save_jobs(records)
+        return reserved
+
+    return bool(_with_job(job_id, reserve, missing=False))
+
+
+def record_failure_alert_outcome(job_id: str, identity: Optional[str], outcome: str) -> None:
+    """Update only the cooldown reservation whose transport produced this outcome."""
+    if not identity:
+        return
+
+    def apply(records, _index, job):
+        state = job.get("failure_alert_state")
+        if not isinstance(state, dict) or (state.get("request_id") or state.get("queue_execution_id")) != identity:
+            return
+        if state.get("request_outcome") != outcome:
+            state["request_outcome"] = outcome
+            if state.get("outcome") in {"requested", "queued"}:
+                state["outcome"] = outcome
+            save_jobs(records)
+
+    _with_job(job_id, apply)
+
+
 def _record_run_outcome(
     job: dict[str, Any], success: bool, error: Optional[str], delivery_error: Optional[str],
     status: Optional[str], now: str, *, silent: bool = False,
@@ -2412,6 +2509,9 @@ def _record_run_outcome(
         job.pop("preflight_alerted", None)
         job.pop("last_fire_error", None)
         job["failure_streak"] = 0
+        alert = job.get("failure_alert_state")
+        if isinstance(alert, dict):
+            alert.update(cooldown_active=False, outcome="reset_success", checked_at=now)
     elif not cancelled:
         # Consecutive agent-failure streak; delivery failures do NOT count
         # (scheduler._failure_streak_nudge).
@@ -2430,7 +2530,9 @@ def _record_run_outcome(
         job["run_claim"] = None
 
 
-def _advance_after_run(job: dict[str, Any], now: str, *, ladder_rung: bool = False) -> None:
+def _advance_after_run(
+    job: dict[str, Any], now: str, *, success: bool, ladder_rung: bool = False, started_at: Optional[str] = None,
+) -> None:
     """Bump ``repeat.completed`` and recompute ``next_run_at``; retire the record as a terminal
     completion when the repeat limit is reached or a one-shot has no further run.
 
@@ -2461,8 +2563,20 @@ def _advance_after_run(job: dict[str, Any], now: str, *, ladder_rung: bool = Fal
             _complete_job_record(job)
             return
 
-    job["next_run_at"] = compute_next_run(
-        job["schedule"], now, timezone=job.get("timezone"))
+    schedule = job["schedule"]
+    anchored = kind == "interval" and "anchor_ms" in schedule
+    if anchored and not success:
+        # The old anchored scheduler only preserves the start cadence on success.
+        schedule = {key: value for key, value in schedule.items() if key != "anchor_ms"}
+    next_run = compute_next_run(schedule, now, timezone=job.get("timezone"))
+    if anchored and started_at and success:
+        from cron.interval_schedule import next_run as next_anchored_run
+        start = _parse_aware(started_at)
+        current = _parse_aware(now)
+        if next_run is not None and start is not None and current is not None and not _instant_after(start, current):
+            job["last_started_at"] = started_at
+            next_run = next_anchored_run(schedule, current, start)
+    job["next_run_at"] = next_run
     if job["next_run_at"] is not None:
         if job.get("state") != "paused":
             job["state"] = "scheduled"
@@ -2497,6 +2611,8 @@ def mark_job_run(
     quota_hold_seconds: Optional[float] = None,
     recover_consumed_fire: bool = False,
     silent: bool = False,
+    started_at: Optional[str] = None,
+    error_classification: Optional[dict] = None,
 ) -> bool:
     """Mark a job as run: update last_run_at/last_status, bump completed, recompute next_run_at,
     and retire the record as a terminal completion when the repeat limit is reached. A manual run
@@ -2520,7 +2636,10 @@ def mark_job_run(
     consumed fire when the provider reopens; manual runs retain the natural schedule
     (cron/quota_hold.py, #89376).
     """
+    auto_disabled = False
+
     def apply(jobs, _i, job):
+        nonlocal auto_disabled
         if execution_id is not None and execution_id in job.get("canonical_completions", []):
             return True
         if expected_fire_owner is not None:
@@ -2533,6 +2652,10 @@ def mark_job_run(
         now = _hermes_now().isoformat()
         extra = extra_fire.is_extra(job)  # read before the outcome clears the claim
         held = extra_fire.held_markers(job) if extra else {}
+        from cron import error_policy
+
+        selected = error_policy.validate(job)
+        previous_failure_streak = job.get("failure_streak") or 0
         _record_run_outcome(job, success, error, delivery_error, status, now, silent=silent)
         job.update(held)  # a run-now queued mid-run is its own fire, not this one
         if execution_id is not None:  # retire ids recovery can no longer replay; latest stays last
@@ -2541,16 +2664,29 @@ def mark_job_run(
         if extra:  # a manual run: repeat budget and pending occurrence untouched
             extra_fire.settle(job, now)
         else:
-            _advance_after_run(job, now, ladder_rung=ladder_rung)
+            _advance_after_run(job, now, success=success, ladder_rung=ladder_rung,
+                               started_at=started_at if not previous_failure_streak else None)
+        if selected:
+            if success or not error_classification:
+                job.pop("last_error_classification", None)
+            else:
+                job["last_error_classification"] = error_classification
+            if not extra:
+                job.pop("error_next_run_at", None)
+                if not success and status != "cancelled" and not is_terminal_job(job):
+                    auto_disabled = error_policy.disable_after_failures(job, now)
+                    if not auto_disabled:
+                        if retry_at := error_policy.failure_next(job, now, started_at, previous_failure_streak):
+                            job.update(next_run_at=retry_at, error_next_run_at=retry_at)
         from cron import quota_hold
         from cron.unreachable_retry import clear_state, plan_retry
 
-        if not success and (model_unreachable or storage_busy) and not is_terminal_job(job):
+        if not selected and not success and (model_unreachable or storage_busy) and not is_terminal_job(job):
             plan_retry(job, cause="storage_busy" if storage_busy else "model_unreachable")
         else:
             # Any run past the transient gate (either outcome) resets the re-run ladder.
             clear_state(job)
-        if not success and quota_hold_seconds and not is_terminal_job(job):
+        if not selected and not success and quota_hold_seconds and not is_terminal_job(job):
             quota_hold.plan_hold(job, quota_hold_seconds, recover_consumed_fire=recover_consumed_fire)
         else:
             quota_hold.clear_state(job)
@@ -2567,7 +2703,13 @@ def mark_job_run(
             return False
         return found
 
-    return _under_fire_fence(job_id, locked)
+    marked = _under_fire_fence(job_id, locked)
+    # The next tick also transfers an event that survives an interrupted booking.
+    if marked and auto_disabled:
+        from cron.error_policy import enqueue_pending_notifications
+
+        enqueue_pending_notifications(job_id)
+    return marked
 
 
 def claim_dispatch(job_id: str) -> bool:
@@ -3209,7 +3351,14 @@ def _evaluate_due_job(job: dict[str, Any], scan: _DueScan, run_claim_ttl: float)
     manual_run = job.get("manual_run_at") == next_run
     from cron.occurrences import completed_occurrence, scheduled_instant
 
-    if not manual_run and completed_occurrence(job, next_run):
+    from cron.error_policy import owns_retry
+
+    try:
+        policy_retry = owns_retry(job)
+    except ValueError as exc:
+        logger.warning("Skipping cron job %s with invalid schedule error policy: %s", job["id"], exc)
+        return False
+    if not manual_run and not policy_retry and completed_occurrence(job, next_run):
         new_next = d.recompute_next() if recurring else None
         if new_next:
             scan.persist(job["id"], next_run_at=new_next)
@@ -3219,19 +3368,20 @@ def _evaluate_due_job(job: dict[str, Any], scan: _DueScan, run_claim_ttl: float)
     # misfire on it — skip it entirely.
     if kind == "cron" and not manual_run and zone is None and _repair_timezone_shifted_cron(d):
         return False
-    d.next_run_dt = _rearm_stale_error_recurring(d)
+    if not policy_retry:
+        d.next_run_dt = _rearm_stale_error_recurring(d)
     if _instant_after(d.next_run_dt, now):
         return False
 
     # Only the dispatch snapshot carries this field; never infer it from a later stamp.
     job["_scheduled_instant"] = None if manual_run else scheduled_instant(job.get("next_run_at"))
 
-    if not manual_run and kind == "cron" and _reanchor_stale_cron(d):
+    if not manual_run and not policy_retry and kind == "cron" and _reanchor_stale_cron(d):
         return False
     grace = _compute_grace_seconds(d.schedule, job.get("grace_minutes"))
     from cron.missed_runs import fast_forward_missed_recurring, retire_expired_oneshot
 
-    if not manual_run and recurring and fast_forward_missed_recurring(d, grace):
+    if not manual_run and not policy_retry and recurring and fast_forward_missed_recurring(d, grace):
         return False
     if kind == "once":
         if retire_expired_oneshot(d) or _oneshot_dispatch_limit_reached(job, scan):
@@ -3322,19 +3472,20 @@ def _get_due_jobs_locked() -> list[dict[str, Any]]:
 # the disk.
 # Unlike the quick-snapshot store (`hermes_cli.backup`, capped at 20) it had no retention, so a
 # frequently-scheduled job on a long-running deploy accumulated one file per run forever and could fill the
-# disk (#52383). Keep the most recent N files per job; a non-positive value disables pruning (opt-out).
+# disk (#52383). Keep the most recent N files plus the newest 10 failed runs;
+# a non-positive value disables pruning (opt-out).
 _CRON_OUTPUT_DEFAULT_KEEP = 50
 
 
 def _cron_output_keep() -> int:
-    """Per-job output-file retention cap (``cron.output_retention``)."""
+    """Per-job recent-output window (``cron.output_retention``), plus up to 10 failed runs."""
     return _cron_config_number("output_retention", _CRON_OUTPUT_DEFAULT_KEEP, int)
 
 
 def _prune_job_output(job_output_dir: Path, keep: int) -> int:
-    """Remove the oldest ``*.md`` run-output files beyond *keep*; returns count deleted. Filenames
-    are timestamps, so a reverse lexical sort is newest-first. Non-positive *keep* disables pruning;
-    failures are swallowed so they can never break output saving."""
+    """Keep the newest *keep* outputs and newest 10 ``*.failed.md`` outputs (at most *keep* + 10).
+    Filenames start with timestamps, so a reverse lexical sort is newest-first. Non-positive *keep*
+    disables pruning; I/O failures are swallowed so they can never break output saving."""
     if keep <= 0:
         return 0
     try:
@@ -3343,8 +3494,11 @@ def _prune_job_output(job_output_dir: Path, keep: int) -> int:
             key=lambda f: f.name, reverse=True)
     except OSError:
         return 0
+    failed = [f for f in files if f.name.endswith(".failed.md")][:10]
     deleted = 0
     for stale in files[keep:]:
+        if stale in failed:
+            continue
         try:
             stale.unlink()
             deleted += 1
@@ -3353,13 +3507,14 @@ def _prune_job_output(job_output_dir: Path, keep: int) -> int:
     return deleted
 
 
-def save_job_output(job_id: str, output: str):
-    """Save job output to file."""
+def save_job_output(job_id: str, output: str, *, success: bool = True):
+    """Save output, marking failed runs for the bounded failure-retention reserve."""
     ensure_dirs()
     job_output_dir = _job_output_dir(job_id)
     _ensure_cron_dir(job_output_dir)
     _secure_dir(job_output_dir)
-    output_file = job_output_dir / f"{_hermes_now().strftime('%Y-%m-%d_%H-%M-%S')}.md"
+    suffix = ".md" if success else ".failed.md"
+    output_file = job_output_dir / f"{_hermes_now().strftime('%Y-%m-%d_%H-%M-%S')}{suffix}"
     atomic_write_text(output_file, output, tmp_prefix=".output_", mode=0o600)
     _secure_file(output_file)
     # Bound per-job output growth so long-running deploys don't fill the disk (#52383).

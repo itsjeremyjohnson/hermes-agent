@@ -384,9 +384,9 @@ def _resolve_incidents_for_recovered_job(job: dict) -> None:
     """Best-effort: a successful run marks the job's open incidents ``resolved`` (never touches an
     operator ``closed`` ack). Store errors log at debug; delivery is unaffected."""
     try:
-        from cron.incidents import close_incidents_for_recovered_job
+        from cron.incident_delivery import resolve_after_recovery
 
-        close_incidents_for_recovered_job(job["id"])
+        resolve_after_recovery(job)
     except Exception as exc:
         logger.debug("Incident store unavailable for job %s (delivery unaffected): %s", job["id"], exc)
 
@@ -1350,11 +1350,6 @@ def drain_delivery_queue(adapters, loop) -> int:
             queued_job, queued_content, adapters=adapters, loop=loop,
             for_failure=queued_for_failure,
         )
-        # The ping left the process: book the incident alerted. A notice every target hid
-        # (warning notifications suppressed) is a durable disposition, not an alert.
-        if (not error and queued_for_failure
-                and not queued_job.get("_notification_all_targets_suppressed")):
-            _mark_incident_alerted(queued_job.get("_failure_incident_id"))
         return error
 
     return drain(send)
@@ -1846,6 +1841,12 @@ def _open_cron_session_db(job: dict):
     return None
 
 
+def _run_cron_agent(agent, prompt, job, task_id):
+    from cron.scheduler_agent_policy import run_agent
+
+    return run_agent(agent, prompt, job, task_id)
+
+
 def _run_agent_with_watchdog(
     agent, prompt: str, job: dict, job_id: str, job_name: str, task_id: str, cancel_event,
     worker_state: Optional[dict] = None,
@@ -1895,7 +1896,7 @@ def _run_agent_with_watchdog(
     # Carry scheduler-scoped ContextVar state (e.g. env passthrough) into the worker thread.
     _cron_context = contextvars.copy_context()
     _cron_future = _cron_pool.submit(
-        _cron_context.run, agent.run_conversation, prompt, task_id=task_id)
+        _cron_context.run, _run_cron_agent, agent, prompt, job, task_id)
     if worker_state is not None:
         worker_state["future"] = _cron_future
     _inactivity_timeout = False
@@ -2425,6 +2426,9 @@ def run_job(
     ``extra_prompt``: optional per-run context from ``cronjob(action='run', prompt=...)`` (#57331). Appended
     to the stored prompt for this fire only — never persisted to the job definition.
     """
+    from cron import scheduler_agent_policy
+
+    scheduler_agent_policy.begin(job)
     from gateway.session_cron import current_execution
     owner_execution = current_execution()
     if owner_execution is not None and owner_execution[2:] != (job['id'], execution_id):
@@ -2476,6 +2480,7 @@ def run_job(
         result = _run_agent_with_watchdog(
             agent, prompt, job, job_id, job_name, scope.task_id, cancel_event,
             worker_state=_worker_state)
+        scheduler_agent_policy.result(job, result, agent)
         final_response = _final_response_from_result(result, job_id, job_name, AIAgent)
         if (setup.fallback_notice and final_response.strip() and not _is_cron_silence_response(final_response)
                 and _cron_failure_marker_error(final_response) is None):
@@ -2498,6 +2503,7 @@ def run_job(
         return True, output, final_response, None
 
     except (Exception, ConfigBackendUnavailable) as e:  # the plane being down fails THIS fire only
+        scheduler_agent_policy.exception(job, e, agent)
         if scope is None:
             # Preparation exceptions historically propagate to the owner, rather than becoming
             # a scheduler result. The finally still owns the admission row's end attempt.
@@ -2797,7 +2803,6 @@ def _compose_run_delivery(
         deliver_content = blocked_config_notice(job.get("name") or job["id"], _pf_text)
     elif success:
         deliver_content = final_response
-        _resolve_incidents_for_recovered_job(job)
     else:
         # Record the job+error signature once; withhold the per-run ping while the operator
         # already acked it (closed) or was already told (alerted, inside the reminder cooldown).
@@ -2922,7 +2927,7 @@ def _save_compose_deliver(
         # remove_job() already deleted this job's output dir; saving would re-create an orphan.
         output_file = (
             None if self_removal_delivery_allowed(job["id"])
-            else save_job_output(job["id"], output))
+            else save_job_output(job["id"], output, success=d.success))
     if verbose and output_file is not None:
         logger.info("Output saved to: %s", output_file)
 
@@ -2940,9 +2945,19 @@ def _save_compose_deliver(
     ) = _compose_run_delivery(
         job, success=d.success, error=d.error, final_response=final_response,
         output_file=output_file, agent_declared=d.agent_declared)
+    if d.success:
+        with fence.side_effect_fence() as owns_recovery:
+            if not owns_recovery:
+                raise _FireClaimLostDuringSideEffect
+            _resolve_incidents_for_recovered_job(job)
+    elif d.failure_incident_id:
+        job["_failure_incident_id"] = d.failure_incident_id
     # Whitespace-only == empty: skip delivery; the guard below marks it a soft failure.
     d.should_deliver = bool(deliver_content.strip()) and not _silent_alert
-    if d.should_deliver and not d.success and (job.get("_model_unreachable") or job.get("_session_storage_busy")):
+    from cron.error_policy import agent_selected
+
+    if (d.should_deliver and not d.success and not agent_selected(job)
+            and (job.get("_model_unreachable") or job.get("_session_storage_busy"))):
         # No tool ran and a bounded automatic re-run will be scheduled
         # (cron/unreachable_retry.py): hold the failure notice — the re-run either
         # delivers the real result or, once the ladder is exhausted, the next failure
@@ -2983,6 +2998,14 @@ def _save_compose_deliver(
         with fence.side_effect_fence() as owns_delivery:
             if not owns_delivery:
                 raise _FireClaimLostDuringSideEffect
+            if not d.success and not _may_request_failure_alert(job, queue_execution_id=execution_id):
+                d.should_deliver = False
+                return
+            if not d.success:
+                from cron.incident_delivery import begin_alert
+
+                begin_alert(job["id"], execution_id, d.failure_incident_id)
+            job["_canonical_delivery_id"] = execution_id
             queued = enqueue(execution_id, queued_job, deliver_content, for_failure=not d.success)
             # The queue owns this send even if subsequent bookkeeping fails.
             d.delivery_attempted = True
@@ -2992,6 +3015,14 @@ def _save_compose_deliver(
         with fence.side_effect_fence() as owns_delivery:
             if not owns_delivery:
                 raise _FireClaimLostDuringSideEffect
+            if not d.success and _normalize_deliver_value(_delivery_lane_value(job, for_failure=True)) != "local":
+                if not _may_request_failure_alert(job, request_id=execution_id):
+                    d.should_deliver = False
+                    return
+            if not d.success:
+                from cron.incident_delivery import begin_alert
+
+                begin_alert(job["id"], execution_id, d.failure_incident_id)
             d.delivery_attempted = True
             d.delivery_error = _deliver_result(
                 job,
@@ -3009,6 +3040,22 @@ def _save_compose_deliver(
         logger.error("Delivery failed for job %s: %s", job["id"], de)
 
 
+def _may_request_failure_alert(
+    job: dict, *, queue_execution_id: Optional[str] = None, request_id: Optional[str] = None,
+) -> bool:
+    if job.get("failure_alert_cooldown_seconds") is None:
+        return True
+    from cron.jobs import reserve_failure_alert
+    claim = job.get("fire_claim")
+    owner = claim.get("by") if isinstance(claim, dict) else None
+    try:
+        return reserve_failure_alert(job["id"], expected_fire_owner=owner, queue_execution_id=queue_execution_id,
+                                     request_id=request_id)
+    except (OSError, RuntimeError, ValueError):
+        logger.exception("Failure-alert cooldown unavailable for job %s", job["id"])
+        return False
+
+
 def _deliver_crash_failure(
     job: dict, err_text: str, *, adapters, loop,
 ) -> tuple[Optional[str], str]:
@@ -3018,6 +3065,14 @@ def _deliver_crash_failure(
     incident_acked, failure_incident_id = _upsert_incident_for_failure(job, err_text)
     if incident_acked:
         return None, "suppressed_acked"
+    if normalized_deliver != "local" and not _may_request_failure_alert(
+            job, request_id=job.get("execution_id")):
+        return None, "suppressed"
+    job["_failure_incident_id"] = failure_incident_id
+    if normalized_deliver != "local":
+        from cron.incident_delivery import begin_alert
+
+        begin_alert(job["id"], job.get("execution_id"), failure_incident_id)
     delivery_error = None
     try:
         delivery_error = _deliver_result(
@@ -3038,8 +3093,11 @@ def _deliver_crash_failure(
         normalized_deliver=normalized_deliver, incident_acked=False, success=False,
         delivery_queued=job.get("last_delivery_queued"),
         notification_suppressed=bool(job.get("_notification_all_targets_suppressed")))
-    if delivery_outcome in ("delivered", "not_configured"):
-        _mark_incident_alerted(failure_incident_id)
+    from cron.incident_delivery import record_terminal_alert
+
+    if not job.get("_canonical_delivery_id"):
+        record_terminal_alert(job["id"], job.get("execution_id"), failure_incident_id, delivery_outcome,
+                              confirmed=bool(job.get("_delivery_any_confirmed")))
     return delivery_error, delivery_outcome
 
 
@@ -3175,6 +3233,9 @@ def _run_one_job_body(
             install_profile_terminal_scope)
 
         _terminal_scope_token = install_profile_terminal_scope(_get_hermes_home())
+        from cron.error_policy import validate
+
+        validate(job)
         # Defer agent teardown until AFTER delivery: closing first races the live send against a
         # torn-down async client (#58720). run_job hands the agent back via this list instead.
         _deferred_agents: list = []
@@ -3207,6 +3268,10 @@ def _run_one_job_body(
             return True
 
         success, error, agent_declared = _apply_agent_failure_marker(job, success, error, final_response)
+        if agent_declared:
+            from cron.scheduler_agent_policy import terminal
+
+            terminal(job, "agent_declared_failure")
 
         # Agent is still live through delivery; wrap ALL of save/compose/deliver in try/finally so a
         # raise anywhere still tears the deferred agent down.
@@ -3305,7 +3370,10 @@ def _run_one_job_body(
                 not _consume_interrupted_flag(job["id"], execution_token)
                 and not self_removal_delivery_allowed(job["id"])  # no record left to mark
             ):
-                mark_kwargs = {}
+                mark_kwargs = {"execution_id": execution_id}
+                from cron.scheduler_agent_policy import orchestration_failure
+
+                orchestration_failure(job, e, mark_kwargs)
                 if fire_owner is not None:
                     mark_kwargs["expected_fire_owner"] = fire_owner
                 if contained:
@@ -3467,8 +3535,10 @@ def _launch_external_cron_worker(job: dict) -> bool:
     ack_path = handoff_dir / f"{execution_id}.ready"
     # Captured so a worker that dies before its acknowledgement can name the cause (#112729).
     stderr_path = handoff_dir / f"{execution_id}.stderr"
+    from cron.scheduler_worker_env import hermes_child_python
     command = [
-        sys.executable,
+        # Not always sys.executable: a foreign interpreter cannot load the committed generation.
+        hermes_child_python(Path(project_root_str())),
         "-m",
         "cron.scheduler",
         "--external-worker-file",
@@ -3562,7 +3632,7 @@ def _launch_external_cron_worker(job: dict) -> bool:
     # boot. See cron/scheduler_worker_env.py and cron/worker_bootstrap.py.
     from cron.scheduler_worker_env import pin_hermes_tree_on_pythonpath
     repo_root = Path(project_root_str())
-    worker_env = pin_hermes_tree_on_pythonpath(worker_env, repo_root)
+    worker_env = pin_hermes_tree_on_pythonpath(worker_env, repo_root, command[0])
     worker_env[WORKER_MARKER] = "1"
     try:
         stderr_fd = os.open(stderr_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -3735,9 +3805,13 @@ def _run_external_worker_payload(payload_path: Path, ack_path: Path) -> bool:
         # discovery; this process starts with the builtin registry alone, so hydrating without it
         # silently dropped every plugin-sourced credential (#121929). Runs under the home override
         # so a multiplexed worker loads the OWNING profile's plugins, not the launch profile's.
+        # The profile's .env is not in scope yet (the launch strips its keys), so a ref it defines
+        # must not warn here; the scoped reads below still warn for one that stays unset.
+        from hermes_cli.config import defer_unset_env_ref_warnings
         from hermes_cli.plugins import discover_plugins
 
-        discover_plugins()
+        with defer_unset_env_ref_warnings():
+            discover_plugins()
         hydrate_profile_secret_sources(profile_home)
         secret_token = set_secret_scope(build_profile_secret_scope(profile_home), profile_home=str(profile_home))
         # This process never ran gateway startup, so the OWNING profile's ``hooks:`` block (shell
@@ -4255,9 +4329,12 @@ if __name__ == "__main__":
         # log handler every adoption/ack failure below would otherwise be
         # invisible to the persistent log.
         try:
+            from hermes_cli.config import defer_unset_env_ref_warnings
             from hermes_logging import setup_logging
 
-            setup_logging(hermes_home=_get_hermes_home(), mode="cron")
+            # Reads config.yaml before the profile secret scope exists (see the payload runner).
+            with defer_unset_env_ref_warnings():
+                setup_logging(hermes_home=_get_hermes_home(), mode="cron")
         except Exception:
             pass
         raise SystemExit(

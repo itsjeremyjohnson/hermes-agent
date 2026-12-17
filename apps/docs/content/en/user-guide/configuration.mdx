@@ -1112,6 +1112,16 @@ The MCP threshold is always capped at the (possibly context-scaled) generic per-
 
 Hermes also flags **provider-side elision**: when an MCP or web tool result embeds its own truncation markers (`...N more items`, `"has_more": true`, "saved to sandbox" notes), a one-line notice is appended to the result warning that the visible data is incomplete and should be paged/fetched before treating any enumeration as complete.
 
+## Profile toolsets and editor limits
+
+Use `custom_toolsets` to group tool or toolset names under a profile-specific name. Set `agent.strict_platform_toolsets` to `true` if platforms without an explicit `platform_toolsets` entry should start with no tools instead of the platform defaults.
+
+For MCP servers supplied by an ACP editor, `acp.mcp_tools.<server>` accepts the same tool filters as `mcp_servers.<server>.tools`. To cap the number of output tokens in one ACP request, set `agent.max_output_tokens` to a positive integer. The default (`null`) leaves the limit to the provider.
+
+Use `memory.excluded_contexts` to prevent the external memory provider from loading in selected contexts, such as `cron` or `subagent`. Set `agent.bot_mode_manager` to `true` only on a Bot Chat manager that needs batch delegation.
+
+`gateway.api_server.platform_event_routes` maps exact POST paths to messaging platforms. An alias uses the same request verification as the platform's usual callback.
+
 ## Global Toolset Disable
 
 To suppress specific toolsets across the CLI and every gateway platform in one

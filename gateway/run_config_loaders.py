@@ -760,23 +760,25 @@ class GatewayConfigLoadersMixin:
     def _apply_fallback_chain_to_agent(agent: Any, chain: list | None) -> None:
         """Keep a cached agent's fallback chain aligned with current config.
 
-        Skips the rewrite while a cooldown holds the agent on an activated fallback provider
-        (``restore_primary_runtime`` owns that lifecycle); otherwise replaces the chain so
-        mid-uptime ``fallback_providers`` edits apply without a restart.
-
-        When primary is active (or cooldown expired), replace the chain so mid-uptime ``fallback_providers``
-        edits take effect without requiring a gateway restart (#60955).
+        Replaces the chain so mid-uptime ``fallback_providers`` edits take effect without a
+        restart (#60955). While a cooldown holds the agent on an activated fallback, an unchanged
+        chain is left alone and a changed one is adopted and walked from the top at the next
+        failure. The activation, the cooldown and the active route are not written here
+        (``restore_primary_runtime`` owns them). Why, and what the restarted walk retries and
+        skips: the fallback policy.
         """
         if agent is None:
             return
         new_chain = list(chain or [])
-        rate_limited_until = getattr(agent, "_rate_limited_until", 0) or 0
-        if getattr(agent, "_fallback_activated", False) and rate_limited_until > hermes_time.deadline_clock():
-            return
         old_chain = list(getattr(agent, "_fallback_chain", []) or [])
+        rate_limited_until = getattr(agent, "_rate_limited_until", 0) or 0
+        activated = getattr(agent, "_fallback_activated", False)
+        cooling_down = activated and rate_limited_until > hermes_time.deadline_clock()
+        if cooling_down and new_chain == old_chain:
+            return
         agent._fallback_chain = new_chain
         agent._fallback_model = new_chain[0] if new_chain else None
-        if not getattr(agent, "_fallback_activated", False):
+        if not activated or cooling_down:
             agent._fallback_index = 0
         # A config edit means the user changed something — drop the session-scoped unavailability
         # memo so re-configured entries (e.g. credentials added mid-uptime) get retried. Only on real

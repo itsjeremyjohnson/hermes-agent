@@ -27,6 +27,10 @@ _LINUX_SOCKET_DIR_BUDGET = 107 - len("/bu-.sock") - 64
 
 # The env keys that, with BU_NAME, identify one harness daemon (a profile's dirs are its own).
 HARNESS_DIR_KEYS = ("BH_RUNTIME_DIR", "BH_RUNTIME_DIR_SHARED", "BH_TMP_DIR", "BH_TMP_DIR_SHARED")
+# browser-harness 0.1.14+ splits a daemon's tabs by owner (BH_OWNER, else an inherited Claude Code or Codex
+# session id). Every Hermes child names this one owner, so a daemon (one per BU_NAME) has one owner, as
+# before 0.1.14, and the current_tab read-back below asks for that owner's tab.
+HARNESS_OWNER = "hermes"
 
 
 def daemon_identity(env: dict) -> tuple[str, ...]:
@@ -88,7 +92,8 @@ def harness_current_target(env: dict, timeout: float = 2.0) -> Optional[str]:
             conn.connect(str(harness_pid_file(env, ".sock").resolve()))
         with conn:
             conn.settimeout(timeout)
-            req = {"meta": "current_tab", **({"token": token} if token else {})}
+            req = {"meta": "current_tab", **({"owner": env["BH_OWNER"]} if env.get("BH_OWNER") else {}),
+                   **({"token": token} if token else {})}
             conn.sendall((json.dumps(req) + "\n").encode())
             data = b""
             while not data.endswith(b"\n") and len(data) < 1 << 16:

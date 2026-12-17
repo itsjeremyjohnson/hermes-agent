@@ -681,11 +681,19 @@ def _settle_leftover_steer(agent, result) -> bool:
     return user_stop
 
 
+def _progress_line_final_fields(progress_line_final: Optional[int], interrupted: bool) -> dict[str, int]:
+    """``{"progress_line_final": n}`` when finish_text_response's "break" verdict says the turn
+    ended on a progress line after tool work and the turn was not interrupted."""
+    if progress_line_final is None or interrupted:
+        return {}
+    return {"progress_line_final": progress_line_final}
+
+
 def finalize_turn(
     agent, *, final_response, api_call_count, interrupted, failed, messages, conversation_history,
     effective_task_id, turn_id, user_message, original_user_message, _should_review_memory,
     _turn_exit_reason, _pending_verification_response=None,
-    _pending_verification_response_previewed=False,
+    _pending_verification_response_previewed=False, progress_line_final=None,
 ):
     """Run the post-loop finalization and return the turn ``result`` dict."""
     from agent.conversation_loop import logger
@@ -892,6 +900,7 @@ def finalize_turn(
     }
     if agent._tool_guardrail_halt_decision is not None:
         result["guardrail"] = agent._tool_guardrail_halt_decision.to_metadata()
+    result.update(_progress_line_final_fields(progress_line_final, interrupted))
     # Persistence failures already set failed=True; also stamp `error` so the gateway
     # surfaces status="error" (desktop can toast) instead of a quiet complete frame, plus
     # the machine-readable cause 'session_persistence_failed:<locked|compression|...>'.

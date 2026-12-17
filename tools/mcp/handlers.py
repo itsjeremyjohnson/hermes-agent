@@ -30,7 +30,8 @@ from tools.context import capture_thread_callbacks, current_tool_progress
 from tools.mcp.models import _exc_str, _sanitize_error, exact_mcp_identifier, mcp_field
 from tools.mcp import runtime as _loop
 from tools.mcp.models import (
-    _AdmissionLapsed, _call_admission, _check_call_admission, _foreign_admission, _resolve_server_key, _server_key)
+    _AdmissionLapsed, _bind_owning_scope, _call_admission, _check_call_admission, _foreign_admission,
+    _rate_limit_grace_active, _resolve_server_key, _server_key)
 from tools.mcp.schema import (
     _MCP_HARD_RESULT_CAP_CHARS, _cache_mcp_audio_block, _cache_mcp_image_block, _mcp_result_with_native_images,
     _render_mcp_dropped_block_notice, _render_mcp_resource_block, _strip_reserved_meta_keys,
@@ -116,10 +117,17 @@ def _acquire_call_server(server_name: str, tool_timeout: float):
         )
     server = _discovery._get_connected_server_for_call(server_name)
     wait = min(5.0, float(tool_timeout or 5.0))
-    if server is not None and server.session is None and _loop._can_proactively_wake(server):
+    rate_limited = server is not None and _rate_limit_grace_active(server)
+    if server is not None and server.session is None and not rate_limited and _loop._can_proactively_wake(server):
         _loop._wake_if_disconnected(server)
     if server and (server.session or _loop._wait_for_server_session_ready(server, timeout=wait)):
         return server, None
+    if server and _rate_limit_grace_active(server):
+        # No breaker strike and no reconnect request: either would add load to a server that asked
+        # for less, and the run loop is already backing off.
+        return None, tool_error(f"MCP server '{server_name}' is rate limiting requests (HTTP 429); Hermes is "
+                                f"reconnecting with backoff. This tool is still available: retry this call in "
+                                f"about a minute.")
     _models._bump_server_error(server_name)
     if server and (
         getattr(server, "_in_connect_attempt", False) is True
@@ -801,7 +809,8 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
                 for charge in booked:
                     charge.refund()
         return _mcp_result_with_native_images(text, image_paths) if native_images and not _result_is_error(text) else text
-    return _handler
+    # Every entry (the registry and plugins' ``ctx.call_mcp``) runs in the scope that owns the server.
+    return _bind_owning_scope(server_name, _handler)
 
 
 def _make_utility_handler(op: str, log_label: str, rpc, render, required: Optional[str] = None):
@@ -832,7 +841,7 @@ def _make_utility_handler(op: str, log_label: str, rpc, render, required: Option
                 server_name, server, op, _call, tool_timeout,
                 (auth, session_expired),
                 lambda exc: logger.error("MCP %s/%s failed: %s", server_name, log_label, exc))
-        return _handler
+        return _bind_owning_scope(server_name, _handler)
     return _factory
 
 
@@ -934,7 +943,8 @@ def _make_check_fn(server_name: str):
         with _store.lock:
             key = _resolve_server_key(server_name)
             server = _store.servers.get(key)
-            return ((server is not None and (server.session is not None or server._is_recycled_stdio()))
+            return ((server is not None and (server.session is not None or server._is_recycled_stdio()
+                                             or _rate_limit_grace_active(server)))
                     or key in _store.lazy_configs)
 
     def _check() -> bool:
@@ -1071,6 +1081,55 @@ def _deregister_mcp_tool_all_scopes(server, tool_name: str) -> None:
     for scope in scopes:
         registry.deregister(tool_name, scope=scope)
     _forget_mcp_tool_server(tool_name)
+    _restore_server_toolset_alias(key)
+
+
+def _deregister_mcp_tools_in_owner_scope(server, tool_names) -> set[str]:
+    """Deregister *tool_names* of *server* from the owning profile's overlay only; returns the names another
+    profile that adopted the connection still has registered."""
+    from tools.registry import registry
+
+    key = _server_key_for_task(server)
+    toolset = f"mcp-{server.name}"
+    with _store.lock:
+        owner = _models._server_registry_scope(key)
+        adopters = set(_store.tool_scopes.get(key, ())) - {owner}
+    still_adopted: set[str] = set()
+    for tool_name in tool_names:
+        if getattr(registry.snapshot_registration(tool_name, scope=owner), "toolset", None) == toolset:
+            registry.deregister(tool_name, scope=owner)
+        if any(getattr(registry.snapshot_registration(tool_name, scope=s), "toolset", None) == toolset
+               for s in adopters):
+            still_adopted.add(tool_name)
+        else:
+            _forget_mcp_tool_server(tool_name)
+    _restore_server_toolset_alias(key)
+    return still_adopted
+
+
+def _deregister_mcp_tools_in_recorded_scopes(server, tool_names) -> None:
+    """Deregister *tool_names* of *server* from every scope recorded for its connection (the owner and every
+    adopter), wherever this server's toolset still owns the name: the server no longer offers them. Ownership
+    is read per scope, never through the calling thread's registry view."""
+    from tools.registry import registry
+
+    tool_names = set(tool_names)
+    if not tool_names:
+        return
+    key = _server_key_for_task(server)
+    toolset = f"mcp-{server.name}"
+    with _store.lock:
+        scopes = set(_store.tool_scopes.get(key, ())) | {_models._server_registry_scope(key)}
+    for tool_name in tool_names:
+        for scope in scopes:
+            if getattr(registry.snapshot_registration(tool_name, scope=scope), "toolset", None) == toolset:
+                registry.deregister(tool_name, scope=scope)
+        _forget_mcp_tool_server(tool_name)
+    with _store.lock:
+        adopter_tools = getattr(server, "_adopter_tool_names", None)
+        if isinstance(adopter_tools, dict):
+            for names in adopter_tools.values():
+                names.difference_update(tool_names)
     _restore_server_toolset_alias(key)
 
 
@@ -1396,17 +1455,17 @@ def _register_server_tools(name: str, server: "MCPServerTask", config: dict) -> 
 
 def _connection_identity(config: dict) -> tuple:
     """What makes one live connection reusable for another profile: the route fingerprint PLUS
-    everything that authenticates or secures it (``config_fingerprint`` deliberately excludes
+    everything that authenticates or secures it (``route_fingerprint`` deliberately excludes
     credentials so the schema cache survives a token rotation). Two profiles pointing at the same URL
     with different headers/env/auth/client certificates/TLS policy are two identities; borrowing
     across them would call tools as the other user, or under the other profile's ``ssl_verify`` /
     ``strict_redirect_headers``."""
-    from tools.mcp.schema import config_fingerprint
+    from tools.mcp.schema import route_fingerprint
 
     def _frozen(value):
         return json.dumps(value or {}, sort_keys=True, default=str)
 
-    return (config_fingerprint(config), _frozen(config.get("env")), _frozen(config.get("headers")),
+    return (route_fingerprint(config), _frozen(config.get("env")), _frozen(config.get("headers")),
             _auth_type(config), _frozen(config.get("client_cert")), _frozen(config.get("client_key")),
             config.get("ssl_verify", True), bool(config.get("strict_redirect_headers")))
 
@@ -1708,23 +1767,33 @@ def _register_connected_into_current_scope(servers: dict) -> int:
             _store.tool_scopes.setdefault(key, set()).add(scope)
             _store.adopted_identities.setdefault(key, {})[scope] = resolved_ids.get(name)
         _record_scope_trust(name, config, scope)
-        if registry.get_tool_names_for_toolset(f"mcp-{name}"):
-            continue
+        current = set(registry.get_tool_names_for_toolset(f"mcp-{name}"))
         candidates = _tool_candidates(name, server._tools, _make_tool_filter(name, config), server.tool_timeout)
         candidates += _utility_candidates(
             name, _select_utility_schemas(name, server, config), server.tool_timeout)
+        selected = _resolve_name_collisions(name, candidates)
+        if current == {candidate.registry_name for candidate in selected}:
+            continue
+        # A changed adopter policy must not revoke the owner's tools or keep a stale grant: only this
+        # profile's overlay changes.
+        removed = current - {candidate.registry_name for candidate in selected}
+        for tool_name in removed:
+            registry.deregister(tool_name, scope=scope)
         names = _register_candidates(
-            name, _resolve_name_collisions(name, candidates),
+            name, selected,
             check_fn=_make_check_fn(name), scope=lambda: scope, lazy=False, key=key,
             execution_timeout=config.get("timeout"))
-        if names:
-            registered_servers += 1
+        if names or removed:
             with _store.lock:
                 adopter_tools = getattr(server, "_adopter_tool_names", None)
                 if isinstance(adopter_tools, dict):
                     adopter_tools[scope] = set(names)
-                server._registered_tool_names = sorted(
-                    set(getattr(server, "_registered_tool_names", []) or ()) | set(names))
+                if names:
+                    server._registered_tool_names = sorted(
+                        set(getattr(server, "_registered_tool_names", []) or ()) | set(names))
+            _restore_server_toolset_alias(key)
+        if names:
+            registered_servers += 1
     return registered_servers
 
 

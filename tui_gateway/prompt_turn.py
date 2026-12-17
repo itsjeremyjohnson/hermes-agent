@@ -897,6 +897,10 @@ def _invoke_agent(
     try:
         from agent.notification_presentation import notification_turn, event_presentation_muted
         device_token = user_device_sidecar.bind(sid, str(session.get("session_key") or ""), session.get("transport"))
+        unmark_acp = None
+        if getattr(agent, "platform", None) == "acp":
+            from tools.terminal_tool_background import mark_acp_turn
+            unmark_acp = mark_acp_turn()
         try:
             with notification_turn(agent, muted=event_presentation_muted("message.delta", sid), session_id=sid):
                 st.result = agent.run_conversation(run_message, **st.run_kwargs)
@@ -904,6 +908,8 @@ def _invoke_agent(
                 if hold is not None and (rest := hold.finish()) and not getattr(agent, "_mute_notification_reply", False):
                     _emit_delta(rest)
         finally:
+            if unmark_acp is not None:
+                unmark_acp()
             user_device_sidecar.release(device_token)
     finally:
         # Stop AND join before anything emits: a tick surviving past message.complete would
@@ -1071,6 +1077,14 @@ def _complete_turn_payload(session: dict, st: _TurnRun, status_note: str | None,
     # this payload as the authoritative replacement even without a prefix relationship.
     if result.get("response_transformed"):
         payload["response_transformed"] = True
+    if (plf := result.get("progress_line_final")) is not None:
+        payload["progress_line_final"] = plf
+    if (och := result.get("output_cap_hit")) is not None:
+        payload["output_cap_hit"] = och
+    if getattr(agent, "platform", None) == "acp" and status != "interrupted":
+        from agent.turn_owned_jobs import owned_jobs_notice
+        if notice := owned_jobs_notice(agent, str(session.get("session_key") or "")):
+            payload["owned_jobs_notice"] = notice
     # Structured billing-wall descriptor: the client renders recovery without re-parsing text.
     if _billing_block := result.get("billing_block"):
         payload["billing"] = _billing_block

@@ -6,6 +6,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
+from acp.exceptions import RequestError
 from acp.schema import ImageContentBlock, TextContentBlock
 
 from acp_adapter.gateway_server import GatewayACPAgent
@@ -74,7 +75,7 @@ async def test_unacked_remote_image_retry_reuses_the_first_staging(tmp_path, mon
     agent = GatewayACPAgent()
     agent._gateway = _LosesFirstAck(agent)
     agent._snapshots['s'] = {}
-    with pytest.raises(GatewayClientError, match='outcome is unknown'):
+    with pytest.raises(RequestError, match='outcome is unknown'):
         await agent.prompt(_prompt(host['url']), 's')
     await agent.prompt(_prompt(host['url']), 's')
     (_, first), (_, retry) = agent._gateway.calls

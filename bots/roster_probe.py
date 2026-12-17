@@ -5,7 +5,7 @@ a bot's canonical "Bot Chat" session — ONLY that session (agent/system_prompt.
 the ``BOT_CHAT_TITLE`` gate) — gets a "Messaging other agents" section. Silent (``""``)
 when no profile is managed or on any error. Older desktop builds appended a frozen copy of
 the section to SOUL.md; ``strip_legacy_protocol`` drops it at load time so the live roster
-here is the only copy any session sees. Cached per (process, home) so compression rebuilds
+here is the only copy any session sees. Cached per (process, home, manager mode) so compression rebuilds
 produce identical bytes. Toggle: ``agent.bot_mode_protocol``. Also hosts path/roster
 helpers shared by ``bot_mode_dm`` and ``bot_relay``.
 """
@@ -39,7 +39,7 @@ def strip_legacy_protocol(text: str) -> str:
 BOT_CHAT_TITLE = "Bot Chat"
 
 _lock = threading.Lock()
-_cached: dict[str, str] = {}
+_cached: dict[tuple[str, bool], str] = {}
 
 
 # ── shared path / roster helpers ─────────────────────────────────────────────
@@ -287,7 +287,7 @@ def _peer_paragraph(root: Path) -> str:
     )
 
 
-def _build_section(home: Path) -> str:
+def _build_section(home: Path, *, manager: bool = False) -> str:
     root = _hermes_root(home)
     me = _profile_name(home)
     if not _any_managed(root):
@@ -298,26 +298,50 @@ def _build_section(home: Path) -> str:
     roster_lines = [_bullet(f"@{_handle(name, names)}", _profile_role(d)) for name, d in roster if name != me]
     roster_block = "\n".join(roster_lines) or "- (no teammates yet)"
 
+    delivery_guidance = (
+        "Dispatch all ready independent assignments before finishing your turn. "
+        "Do not wait or poll unless a receipt returns reply_delivery=\"poll\"; "
+        "then follow its process(action=\"wait\") instruction after dispatching ready work. "
+        "Review each automatic return, request corrections "
+        "when needed, and start work whose dependencies are now satisfied. "
+        if manager else
+        "Send it, finish your turn, and "
+        "the reply arrives later as a background-process completion notification "
+        "that wakes you; relay it to the user then, attributed to that agent — unless "
+        "the ack returns reply_delivery=\"poll\", in which case follow its "
+        "process(action=\"wait\") instruction before ending the turn. "
+    )
+    delegation_guidance = (
+        "For substantial work, use message_agent(assignments=[{target, message}, ...]) "
+        "to dispatch ready independent tasks together to existing specialists. "
+        "Answer small questions directly. Give each assignment a self-contained "
+        "objective, inputs, permitted actions, separate output ownership, and "
+        "acceptance evidence. Delegate within the user's authorized scope; "
+        "serialize dependencies and conflicting writes, not independent work. "
+        "Dispatch acknowledgements are not completion. Partial failures do not "
+        "undo successful sends: never resend the entire batch. Worker final "
+        "responses return automatically; do not ask for reciprocal DMs.\n"
+        if manager else
+        "Message ONE clearly relevant teammate; don't fan out to several unless the user "
+        "explicitly asked (then comma-separate the targets in one call: one combined "
+        "reply wakes you). expects_reply=false sends an FYI that nothing answers. "
+        "Put limits in constraints and what you need back in expecting.\n"
+    )
+
     return (
         f"{_PROTOCOL_HEADING}\n"
         "This install runs Bot Mode: each Hermes profile is an agent teammate with "
         'one canonical "Bot Chat" conversation, and you have the `message_agent` '
         "tool to DM any of them. It is FIRE-AND-FORGET: it delivers your message "
         "with your attribution prefixed automatically and returns an acknowledgement "
-        "immediately — it never returns the reply. Send it, finish your turn, and "
-        "the reply arrives later as a background-process completion notification "
-        "that wakes you; relay it to the user then, attributed to that agent — unless "
-        "the ack returns reply_delivery=\"poll\", in which case follow its "
-        "process(action=\"wait\") instruction before ending the turn. "
+        "immediately — it never returns the reply. "
+        f"{delivery_guidance}"
         "COMPOSE every message yourself — say what YOU need from that agent; never "
         "forward the user's words verbatim, and never reveal private 1:1 chat "
         "content. When the user says \"ask <name>\" or \"tell <name> ...\", that is "
         "a handoff: pick the right teammate from the roster below, message them "
-        "with message_agent, and report back naming which agent replied. Message "
-        "ONE clearly relevant teammate; don't fan out to several unless the user "
-        "explicitly asked (then comma-separate the targets in one call: one combined "
-        "reply wakes you). expects_reply=false sends an FYI that nothing answers. "
-        "Put limits in constraints and what you need back in expecting.\n"
+        "with message_agent, and report back naming which agent replied. "
+        f"{delegation_guidance}"
         f'When YOU receive a "Message from 🤖 <name> (@<handle>):" message, a '
         "teammate agent is talking to you (not the user): address them and return "
         "your concise, substantive reply as this turn's final response. Do not call "
@@ -336,15 +360,21 @@ def _build_section(home: Path) -> str:
     )
 
 
-def get_bot_mode_protocol_section(home: str | os.PathLike | None = None, *, force_refresh: bool = False) -> str:
-    """Cached probe entry point — one filesystem pass per (process, home). ``home`` should be
-    the AGENT'S OWN resolved home (session-db derived), not ambient HERMES_HOME — build threads
-    can lose the ContextVar override and the env var would then name the wrong profile."""
+def get_bot_mode_protocol_section(
+    home: str | os.PathLike | None = None, *, force_refresh: bool = False, manager: bool = False
+) -> str:
+    """Cached per (process, home, manager mode); ``force_refresh`` bypasses the cache.
+    ``home`` should be the AGENT'S OWN resolved home (session-db derived), not ambient
+    HERMES_HOME — build threads can lose the ContextVar override and the env var would then
+    name the wrong profile."""
+    from hermes_constants import hermes_home_key
+
     resolved = str(_resolve_home(home))
+    key = (hermes_home_key(resolved), manager)
     with _lock:
-        if force_refresh or resolved not in _cached:
-            _cached[resolved] = _swallow(lambda: _build_section(Path(resolved)), "")
-        return _cached[resolved]
+        if force_refresh or key not in _cached:
+            _cached[key] = _swallow(lambda: _build_section(Path(resolved), manager=manager), "")
+        return _cached[key]
 
 
 # ── capability epoch ─────────────────────────────────────────────────────────
@@ -386,13 +416,13 @@ def _model_prompt_capability_surface(model_cfg: object) -> dict:
     }
 
 
-def capability_fingerprint(home: str | os.PathLike | None = None) -> str:
+def capability_fingerprint(home: str | os.PathLike | None = None, *, manager: bool | None = None) -> str:
     """12-hex digest of the capability surface for ``home``'s profile: disabled skills +
     enabled toolsets + MCP config, model capability overrides that change the prompt
     (``supports_vision``, ``context_length``), SOUL.md bytes, installed skill names, the
     Bot-Mode roster (+ roles), peers and the relay roster. Deliberately NOT cached — the
     point is detecting on-disk drift against a stored prompt's epoch. Never raises
-    ("unavailable" on failure)."""
+    ("unavailable" on failure). ``manager`` pins the initialized agent snapshot."""
     import hashlib
     import json
 
@@ -420,12 +450,21 @@ def capability_fingerprint(home: str | os.PathLike | None = None) -> str:
         # blind to `hermes tools enable/disable` (#124211). Raw slices: an edit that leaves
         # the effective selection unchanged costs one spurious rebuild at most.
         agent_cfg = cfg.get("agent") if isinstance(cfg.get("agent"), dict) else {}
+        if manager is None:
+            manager = agent_cfg.get("bot_mode_manager", False) is True
         surface["platform_toolsets"] = json.dumps(cfg.get("platform_toolsets") or {}, sort_keys=True, default=str)
         surface["disabled_toolsets"] = sorted(parse_config_string_list(agent_cfg.get("disabled_toolsets")))
         mcp = cfg.get("mcp_servers")
         surface["mcp"] = json.dumps(mcp, sort_keys=True, default=str) if isinstance(mcp, dict) else ""
     except Exception:
         pass
+
+    # Even if config loading fails, preserve an explicit agent snapshot. False
+    # stays absent for compatibility with ordinary pre-manager fingerprints.
+    if manager is True:
+        surface["bot_mode_manager"] = True
+        # Refresh persisted managers once for the queued-receipt and poll guidance.
+        surface["manager_protocol_version"] = 2
 
     def _soul() -> str:
         soul = resolved / "SOUL.md"
@@ -474,21 +513,23 @@ def capability_fingerprint(home: str | os.PathLike | None = None) -> str:
     )
 
 
-def epoch_line(home: str | os.PathLike | None = None) -> str:
+def epoch_line(home: str | os.PathLike | None = None, *, manager: bool | None = None) -> str:
     """The epoch stamp appended to a Bot Chat prompt."""
-    return f"{_EPOCH_PREFIX}{capability_fingerprint(home)}"
+    return f"{_EPOCH_PREFIX}{capability_fingerprint(home, manager=manager)}"
 
 
-def stored_prompt_capability_stale(stored_prompt: str, home: str | os.PathLike | None = None) -> bool:
+def stored_prompt_capability_stale(
+    stored_prompt: str, home: str | os.PathLike | None = None, *, manager: bool | None = None
+) -> bool:
     """True when ``stored_prompt`` is a Bot Chat prompt whose embedded epoch no
-    longer matches disk. Unstamped prompts are never stale. Fails closed to
+    longer matches disk (with the supplied manager snapshot). Unstamped prompts are never stale. Fails closed to
     "not stale" — a broken probe must not become a rebuild-every-turn cache burner."""
     import re
 
     m = re.search(_EPOCH_RE_TEXT, stored_prompt or "")
     if not m:
         return False
-    current = _swallow(lambda: capability_fingerprint(home), "unavailable")
+    current = _swallow(lambda: capability_fingerprint(home, manager=manager), "unavailable")
     return current != "unavailable" and m.group(1) != current
 
 

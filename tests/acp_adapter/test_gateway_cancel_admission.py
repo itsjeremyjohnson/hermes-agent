@@ -3,6 +3,7 @@ import asyncio
 from unittest.mock import AsyncMock
 
 import pytest
+from acp.exceptions import RequestError
 from acp.schema import TextContentBlock
 
 from acp_adapter.gateway_server import GatewayACPAgent
@@ -136,7 +137,7 @@ async def test_deferred_cancel_failure_cleans_mapping_before_next_submit():
     await asyncio.wait_for(first_started.wait(), 2)
     await agent.cancel('s')
     first_release.set()
-    with pytest.raises(GatewayClientError, match='cancel_failed'):
+    with pytest.raises(RequestError, match='cancel_failed'):
         await asyncio.wait_for(first, 2)
     assert 's' not in agent._admissions
 

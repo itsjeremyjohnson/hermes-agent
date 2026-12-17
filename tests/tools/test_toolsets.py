@@ -246,3 +246,20 @@ class TestResolveToolsetMemo:
         assert get_toolset_calls["n"] == 2, (
             "generation bump must invalidate the memo and re-resolve"
         )
+
+    def test_redefining_a_toolset_narrows_every_toolset_that_includes_it(self):
+        """A runtime toolset redefined with fewer tools must not keep serving its old tools, directly or through a
+        toolset that includes it."""
+        try:
+            toolsets_mod.create_custom_toolset("memo-reader", "reader", tools=["read_file", "search_files", "write_file"])
+            toolsets_mod.create_custom_toolset("memo-review", "review", tools=["memory"], includes=["memo-reader"])
+            wide = resolve_toolset("memo-review")
+            toolsets_mod.create_custom_toolset("memo-reader", "reader", tools=["read_file", "search_files"])
+            narrow = (resolve_toolset("memo-reader"), resolve_toolset("memo-review"))
+        finally:
+            for name in ("memo-reader", "memo-review"):
+                toolsets_mod.TOOLSETS.pop(name, None)
+        assert (wide, narrow) == (
+            ["memory", "read_file", "search_files", "write_file"],
+            (["read_file", "search_files"], ["memory", "read_file", "search_files"]),
+        )

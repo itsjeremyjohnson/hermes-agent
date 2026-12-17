@@ -761,6 +761,36 @@ def _thinking_kwargs(reasoning_config: dict[str, Any], model: str, effective_max
     }
 
 
+# Anthropic rejects a manual ``budget_tokens`` below 1,024; it must also stay below ``max_tokens``.
+_MIN_THINKING_BUDGET = 1024
+
+
+def fit_thinking_budget(fields: Any, max_tokens: int) -> None:
+    """Refit a manual ``thinking`` block in ``fields`` (Messages kwargs, or Converse
+    ``additionalModelRequestFields``) under a lowered ``max_tokens``: keep the 4,096-token answer
+    headroom ``_thinking_kwargs`` reserves when there is room, else the 1,024 minimum, else drop
+    thinking (it cannot fit). Adaptive and disabled thinking pass through."""
+    thinking = fields.get("thinking") if isinstance(fields, dict) else None
+    if not isinstance(thinking, dict) or thinking.get("type") != "enabled":
+        return
+    budget = max(_MIN_THINKING_BUDGET, min(int(thinking.get("budget_tokens") or 0), max_tokens - 4096))
+    if budget < max_tokens:
+        fields["thinking"] = {**thinking, "budget_tokens": budget}
+    else:
+        del fields["thinking"]
+
+
+def cap_anthropic_output(kwargs: dict[str, Any], cap: int) -> None:
+    """Hold built Messages kwargs to an operator output cap: ``max_tokens`` at most ``cap`` and the
+    model's own ceiling (a cap above it 400s: claude-opus-4 emits at most 32,000), with a manual
+    thinking budget refitted below it. Runs on the built kwargs because ``_thinking_kwargs``
+    raises max_tokens to budget + 4096."""
+    ceiling = min(cap, _get_anthropic_max_output(str(kwargs.get("model") or "")))
+    if kwargs.get("max_tokens", 0) > ceiling:
+        kwargs["max_tokens"] = ceiling
+        fit_thinking_budget(kwargs, ceiling)
+
+
 # OpenAI tool_choice -> Anthropic; any other string is a forced tool name.
 _TOOL_CHOICE_MAP = {None: {"type": "auto"}, "auto": {"type": "auto"}, "required": {"type": "any"}}
 

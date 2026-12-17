@@ -368,6 +368,38 @@ async def _discover_and_register_server(name: str, config: dict) -> list[str]:
     return registered_names
 
 
+def _reconcile_tool_policy(servers: dict[str, dict]) -> None:
+    """Bring the tools of this scope's already-connected servers in step with the ``tools`` policy ``servers`` declares
+    now. A connected server is otherwise left as it is, so a policy that changed after it connected (an ACP client's
+    server under a different ``acp.mcp_tools`` filter on the next session) would keep the old registrations. The
+    update goes through the reconcile path's hot policy swap; a server whose swap fails is torn down so the next
+    connect registers under the new policy instead of keeping the old, wider one."""
+    from tools.mcp.schema import tool_policy  # health: allow PLC0415 -- avoid manager<->schema import order
+
+    scope = _models._mcp_registry_scope()
+    for name, config in servers.items():
+        if not isinstance(config, dict) or not mcp_server_enabled(config):
+            continue
+        key = _server_key(name, scope, current=False)
+        with _store.lock:
+            server = _store.servers.get(key)
+        live_config = getattr(server, "_config", None)
+        if (server is None or getattr(server, "session", None) is None or not isinstance(live_config, dict)
+                or tool_policy(live_config) == tool_policy(config)):
+            continue
+        logger.info("MCP server '%s': tool policy changed since it connected; re-registering its tools", name)
+        new_cfg = {k: v for k, v in live_config.items() if k != "tools"}
+        if config.get("tools") is not None:
+            new_cfg["tools"] = config["tools"]
+        try:
+            applied = _runtime._apply_view_policy_update(name, key, server, new_cfg, scope)
+        except Exception:
+            logger.warning("MCP server '%s': tool policy update failed; restarting server", name, exc_info=True)
+            applied = False
+        if not applied:
+            _lifecycle.shutdown_mcp_servers(scope=scope, names={name})
+
+
 def _select_new_servers(servers: dict[str, dict]) -> dict[str, dict]:
     """Pick connect candidates (enabled, not connected/connecting/lazy, not in backoff) and
     refresh per-server bookkeeping. Known servers without a live session are parked or
@@ -565,6 +597,7 @@ def _register_mcp_servers(servers: dict[str, dict]) -> list[str]:
     if not servers:
         logger.debug("No explicit MCP servers provided")
         return _registration._existing_tool_names() if _models._mcp_registry_scope() is not None else []
+    _reconcile_tool_policy(servers)
     new_servers = _select_new_servers(servers)
     if scoped_healed:
         logger.info("MCP: registered %d already-connected server(s) into this profile scope", scoped_healed)
@@ -802,7 +835,11 @@ def is_mcp_tool_parallel_safe(tool_name: str) -> bool:
         return False
     with _store.lock:
         server_name = _store.tool_server_names.get(tool_name)
-        return bool(server_name and _server_key(server_name) in _store.parallel_safe)
+    if not server_name:
+        return False
+    # The planner runs outside the handler: read the opt-in under the scope that owns the server.
+    with _models._owning_scope(server_name), _store.lock:
+        return _server_key(server_name) in _store.parallel_safe
 
 
 def get_mcp_status(configured: Optional[dict[str, dict]] = None, *, include_runtime: bool = True) -> list[dict]:

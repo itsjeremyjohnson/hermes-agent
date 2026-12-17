@@ -1120,15 +1120,28 @@ def _run_llm_review(prompt: str) -> dict[str, Any]:
             agent_kwargs.update(acp_command=acp_command, acp_args=list(rp.get("args") or []))
         from agent.conversation_compression_checkpoint import checkpoint_required_from_config
         from hermes_cli.config import load_config_readonly
+        from hermes_cli.fallback_config import get_fallback_chain
         from hermes_constants import resolve_reasoning_config
 
+        config = load_config_readonly()
+        task = _subdict(config, "auxiliary", "curator")
+        legacy = _subdict(config, "curator", "auxiliary")
+        task_chain = task.get("fallback_chain")
+        pinned = bool(((task.get("provider") or "").strip() not in ("", "auto") and task.get("model"))
+                      or (legacy.get("provider") and legacy.get("model")))
+        # An explicitly selected provider may use this task's chain. The
+        # generic AIAgent chain cannot apply the auxiliary 401-specific gate.
+        if isinstance(task_chain, list):
+            fallback_chain = get_fallback_chain({"fallback_providers": task_chain})
+        else:
+            fallback_chain = [] if pinned else get_fallback_chain(config)
         review_agent = AIAgent(
             model=model_name, provider=provider, api_key=rp.get("api_key"), base_url=rp.get("base_url"),
             api_mode=rp.get("api_mode"), credential_pool=rp.get("credential_pool"),
-            request_overrides=request_overrides, **agent_kwargs,
+            request_overrides=request_overrides, fallback_model=fallback_chain, **agent_kwargs,
             # Same chokepoint as every other surface: without it ``agent.reasoning_effort`` never reaches
             # the review fork and the transport applies its default effort (a 400 on non-reasoning models).
-            reasoning_config=resolve_reasoning_config(load_config_readonly(), model_name),
+            reasoning_config=resolve_reasoning_config(config, model_name),
             # No ``terminal``: a shell mv/cp/rm under the skills tree writes bytes
             # with NO ledger entry, so rollback would restore a hollow skill. Every
             # mutation goes through ledgered skill_manage; dropping the toolset
@@ -1162,6 +1175,11 @@ def _run_llm_review(prompt: str) -> dict[str, Any]:
              contextlib.redirect_stdout(devnull), contextlib.redirect_stderr(devnull):
             conv_result = review_agent.run_conversation(user_message=prompt)
         final = str(conv_result.get("final_response") or "").strip() if isinstance(conv_result, dict) else ""
+        result_meta["model"] = str(
+            (conv_result.get("model") if isinstance(conv_result, dict) else None)
+            or getattr(review_agent, "model", None) or model_name
+        )
+        result_meta["provider"] = str(getattr(review_agent, "provider", None) or provider or "")
         result_meta["final"] = final
         result_meta["summary"] = (final[:240] + "…") if len(final) > 240 else (final or "no change")
         # Tool calls for the report; arguments truncated to 400 chars so a giant skill_manage create doesn't blow it up.

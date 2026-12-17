@@ -191,9 +191,16 @@ class _ModelCatalog:
         return _semantic_provider(provider_id, self.normalize_provider)
 
     def add(self, provider_id: str, model_id: str, name: str, description: str) -> None:
+        from hermes_cli.chat_catalog import is_known_non_chat_model
+
         choice_id = encode_model_choice(provider_id, model_id)
         semantic_id = f"{self.semantic(provider_id)}:{model_id}"
         if not choice_id or choice_id in self.seen_ids or semantic_id in self.seen_semantic_ids:
+            return
+        # The switch refuses these ids with this same check, so a row for one could only fail.
+        # Declared ids in ``providers:`` reach here unfiltered, from a named catalog or the
+        # inventory row of a provider whose every model is one.
+        if is_known_non_chat_model(model_id):
             return
         self.models.append(ModelInfo(model_id=choice_id, name=name, description=description))
         self.seen_ids.add(choice_id)
@@ -246,6 +253,80 @@ class _ModelCatalog:
                 is_current = named_slug.lower() == current_choice_provider and named_model == self.current_model
                 parts = [f"Provider: {named_label}", str(named_desc or "").strip(), "current" if is_current else ""]
                 self.add(named_slug, named_model, named_model, " • ".join(part for part in parts if part))
+
+
+#: Picker id for the profile's own ``model.provider``/``model.default``. ACP clients that pick by id
+#: (T3 Code's ``delegate_task model:"default"``) or take the first row reach the configured model
+#: without knowing how the inventory encodes it.
+PROFILE_DEFAULT_MODEL_ID = "default"
+
+
+def profile_default() -> tuple[str, str] | None:
+    """``(model.provider, model.default)`` from the profile config, ``None`` when no default model is
+    configured. The provider is lower-cased like a picker id, and ``""`` when unset or ``auto``."""
+    from hermes_cli.config import load_config
+
+    model_cfg = load_config().get("model")
+    if isinstance(model_cfg, dict):
+        model, provider = model_cfg.get("default"), model_cfg.get("provider")
+    elif isinstance(model_cfg, str):
+        model, provider = model_cfg, ""
+    else:
+        return None
+    model, provider = str(model or "").strip(), str(provider or "").strip().lower()
+    return (("" if provider == "auto" else provider), model) if model else None
+
+
+def runs_profile_default(configured: tuple[str, str], provider: str, model: str) -> bool:
+    """Whether a session on ``provider``/``model`` runs ``configured``. A configured provider that is unset
+    or ``auto`` leaves the session's provider out of the comparison."""
+    configured_provider, configured_model = configured
+    return model.strip() == configured_model and configured_provider in ("", provider.strip().lower())
+
+
+def agent_provider_identity(agent: object, *, on_fallback: bool) -> str:
+    """The provider a picker id names for ``agent``. A named endpoint's runtime ``provider`` is bare
+    ``custom``; its ``custom:<name>`` identity, which ``parse_model_input`` resolves, is the requested
+    provider. On an active fallback only the fallback's own fields count, never the identity recorded at build."""
+    provider = str(getattr(agent, "provider", None) or "").strip()
+    if provider.lower() != "custom":
+        return provider
+    candidates = [getattr(agent, "requested_provider", "")]
+    if not on_fallback:
+        candidates.append(getattr(agent, "provider_route", ""))
+        candidates.append(getattr(agent, "_acp_requested_provider", ""))
+    for requested in candidates:
+        cleaned = str(requested or "").strip().lower()
+        if cleaned.startswith("custom:") and cleaned[7:].strip():
+            return cleaned
+    return provider
+
+
+def with_profile_default(
+    picker: SessionModelState | None, configured: tuple[str, str] | None, *, on_default: bool
+) -> SessionModelState | None:
+    """Put a ``default`` row for ``configured`` first, keep a provider-qualified ``configured`` listed under
+    its own id, and report ``default`` as current while the session runs it."""
+    if configured is None:
+        return picker
+    provider, model = configured
+    choice = encode_model_choice(provider, model)
+    rows = list(picker.available_models) if picker is not None else []
+    if provider and choice not in {row.model_id for row in rows}:
+        rows.insert(0, ModelInfo(model_id=choice, name=choice, description="Profile default model"))
+    rows.insert(0, ModelInfo(
+        model_id=PROFILE_DEFAULT_MODEL_ID, name=f"Profile default ({choice})",
+        description="model.provider and model.default from this profile's config",
+    ))
+    if on_default:
+        current = PROFILE_DEFAULT_MODEL_ID
+    elif picker is None:
+        # A session with no model and nothing listable has no current row; "" is how
+        # ``build_model_state`` reports an empty authoritative catalog too.
+        current = ""
+    else:
+        current = picker.current_model_id
+    return SessionModelState(available_models=rows, current_model_id=current)
 
 
 def build_model_state(model: str, provider: str, base_url: str) -> SessionModelState | None:

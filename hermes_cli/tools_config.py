@@ -36,7 +36,8 @@ from hermes_cli.tools_config_mcp import (
     _configure_mcp_tools_interactive, _apply_toolset_change, _apply_mcp_change, tools_disable_enable_command)
 from tools.toolsets import (
     CONFIGURABLE_TOOLSETS, PLATFORMS, UNLISTED_TOOLSETS, _DEFAULT_OFF_TOOLSETS, _coerce_platform_toolsets_value,
-    _configurable_keys, _get_platform_tools, _get_plugin_toolset_keys, _platform_default_keys, _projected_plugin_toolsets)
+    _configurable_keys, _get_platform_tools, _get_plugin_toolset_keys, _platform_default_keys, _projected_plugin_toolsets,
+    strict_platform_toolsets)
 # A pinned catalog plugin imports the first name from this file; processes that started on a release up to
 # v0.23.5 import the other two inside functions. Remove at v0.27.0.
 from tools.toolsets import _platform_default_toolset, _xai_credentials_present, enabled_mcp_server_names
@@ -333,13 +334,16 @@ def _parse_enabled_flag(value, default: bool = True) -> bool:
 
 
 def _platform_toolsets_explicitly_saved(config: dict, platform: str) -> bool:
-    """True when ``platform_toolsets.<platform>`` holds an explicitly saved LIST (even ``[]``).
+    """True when ``platform_toolsets.<platform>`` holds an explicitly saved LIST (even ``[]``),
+    or ``agent.strict_platform_toolsets`` is set (unlisted platforms fail closed to ``[]``).
 
     ``_get_platform_tools``'s ``explicitly_configured`` flag without re-running the resolver
     (post-coercion, so a list-literal string counts too): an unset key or a non-list value
-    falls back to the platform default. Callers use this to tell an explicit zero-tool
-    selection (fail closed, #82010) from an absent one ("no restriction").
+    falls back to the platform default unless strict mode is active. Callers use this to tell
+    an explicit zero-tool selection (fail closed, #82010) from an absent one ("no restriction").
     """
+    if strict_platform_toolsets(config):
+        return True
     platform_toolsets = config.get("platform_toolsets") or {}
     raw = platform_toolsets.get(platform)
     return isinstance(_coerce_platform_toolsets_value(raw, platform), list)

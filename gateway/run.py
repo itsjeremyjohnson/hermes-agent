@@ -1904,13 +1904,15 @@ def _bridge_config_to_env(_cfg: dict) -> None:
 def _load_bridge_config(config_path: Path) -> dict:
     """Effective USER config (no defaults) for the presence-sensitive env bridge: only keys the user
     or the managed layer wrote get bridged, else all of DEFAULT_CONFIG would be exported. A bypass
-    worker bridges its frozen explicit snapshot instead: the profile file is exactly what it must not read."""
+    worker bridges its frozen explicit snapshot instead: the profile file is exactly what it must not read.
+    Refs resolve in the target home's own scope, even on a first import inside a routed profile's scope."""
     from agent.safe_worker_policy import worker_config_snapshot
     snapshot = worker_config_snapshot()
     if snapshot is not None:
         return snapshot
-    from hermes_cli.config_effective import load_user_config_effective
-    return load_user_config_effective(config_path)
+    from hermes_cli.config_effective import load_profile_config_effective
+    home = config_path.parent if config_path.name == "config.yaml" else config_path
+    return load_profile_config_effective(home)
 
 
 _config_path = _hermes_home / 'config.yaml'

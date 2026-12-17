@@ -103,6 +103,7 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_executions_status_claimed "
         "ON executions(status, claimed_at DESC, id DESC)"
     )
+    add_column_if_missing(conn, "executions", "deferred_delivery_ids", "deferred_delivery_ids TEXT")
     add_column_if_missing(conn, "executions", "delivery_outcome", "delivery_outcome TEXT")
     add_column_if_missing(conn, "executions", "scheduled_instant", "scheduled_instant TEXT")
     add_column_if_missing(conn, "executions", "progress_at", "progress_at TEXT")
@@ -649,6 +650,17 @@ def give_up_execution(execution_id: str, *, reason: str) -> bool:
         _prune_unlocked(conn)
     _emit_execution_state(record)
     return True
+
+
+def queued_legacy_deliveries() -> list[dict[str, Any]]:
+    """Queued executions with an explicit target list written by a pre-upgrade scheduler."""
+    if not (EXECUTIONS_FILE or get_hermes_home().resolve() / "cron" / "executions.db").is_file():
+        return []
+    with _transaction() as conn:
+        return [dict(row) for row in conn.execute(
+            "SELECT id,job_id,deferred_delivery_ids FROM executions "
+            "WHERE delivery_outcome='queued' AND deferred_delivery_ids IS NOT NULL"
+        )]
 
 
 def list_executions(

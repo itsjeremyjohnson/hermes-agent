@@ -282,13 +282,29 @@ def _run_quiet_single_query(cli, effective_query, emitter=None):
             # Flagged after the loop (finally-equivalent): the wait is the loop's first
             # statement, so anything raising past that point has consumed budget the
             # finalize pass must not re-wait.
+            from tools.message_agent_tool import message_agent_authorized
+
+            manager_review = (getattr(cli.agent, "_bot_mode_manager", False) is True
+                              and message_agent_authorized(cli.agent))
+            def _current_session_id():
+                return getattr(cli, "session_id", "") or ""
+
             try:
                 continued = continue_quiet_notify_completions(
                     getattr(cli, "session_id", "") or "",
                     _follow_up,
                     owns_event=getattr(cli, "_owns_process_notification", None),
                     linger_budget=quiet_notify_linger_seconds(),
+                    manager_review=manager_review,
+                    current_session_id=_current_session_id,
                 )
+            except KeyboardInterrupt:
+                _emit_interrupted_session_end(cli, reason="keyboard_interrupt")
+                if emitter is not None:
+                    exit_single_query(emitter.emit_result(
+                        {"failed": True, "error": "Interrupted"}, session_id=_current_session_id(), exit_code=130))
+                print(f"\nsession_id: {cli.session_id}", file=sys.stderr)
+                exit_single_query(130)
             finally:
                 cli._quiet_notify_linger_done = True
             if isinstance(continued, dict):

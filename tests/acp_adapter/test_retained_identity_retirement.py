@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import acp
 import pytest
+from acp.exceptions import RequestError
 import pytest_asyncio
 
 from hermes_cli.gateway_client import GatewayClientError, GatewayRPCError
@@ -145,7 +146,7 @@ async def test_a_repeated_control_after_other_work_is_new_work(owner, surface, b
         # prompt: A never reached the owner; a turn moves the generation -> the repeat must not
         # re-send A's stale fence (stale_generation) but prepare A afresh.
         owner.wire.lose = ('session.mutate', _model, 'after' if between == 'other-control' else 'before')
-        with pytest.raises(GatewayClientError, match='outcome is unknown'):
+        with pytest.raises(RequestError if surface == 'acp-slash-model' else GatewayClientError, match='outcome is unknown'):
             await control(handle, 'model-a')
         if between == 'other-control':
             await control(handle, 'model-b')
@@ -166,7 +167,7 @@ async def test_a_repeated_prompt_after_a_control_is_new_work(owner, tmp_path, be
     agent = await _acp(owner)
     try:
         owner.wire.lose = ('prompt.submit', lambda params: True, 'after')
-        with pytest.raises(GatewayClientError, match='outcome is unknown'):
+        with pytest.raises(RequestError, match='outcome is unknown'):
             await agent.prompt([acp.text_block('yes')], owner.sid)
         await _settled(owner, 1)
         if between == 'set-model':

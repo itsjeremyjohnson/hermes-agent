@@ -43,7 +43,9 @@ def _(rid, params: dict, _root=_relay_root) -> dict:
     own profiles, or two publishers alternating, shows up as a flapping line (the pushing window
     is in the Desktop's desktop.log ``[bot-relay win=…]`` lines at the same time)."""
     try:
-        from bots.relay import read_remote_roster, write_remote_roster
+        from bots.relay import RelayLeaseHeldError, claim_relay_lease, read_remote_roster, write_remote_roster
+
+        claim_relay_lease(_root(), params.get("relay_id"))
 
         def trace() -> str:
             rows = read_remote_roster(_root())
@@ -51,11 +53,15 @@ def _(rid, params: dict, _root=_relay_root) -> dict:
                 f"{r.get('connection_id')}/{r.get('profile')}={r.get('title')!r}" for r in rows) + "]"
 
         before = trace()
-        count = write_remote_roster(_root(), params.get("agents"))
+        count = write_remote_roster(_root(), params.get("agents"), params.get("relay_id"))
         after = trace()
         if after != before:
             logging.getLogger(__name__).info("bot_relay roster changed: %s -> %s", before, after)
         return _ok(rid, {"count": count})
+    except RelayLeaseHeldError as e:
+        return _err(rid, 4095, str(e), data={"reason": e.reason})
+    except ValueError as e:
+        return _err(rid, 4000, str(e))
     except Exception as e:
         return _err(rid, 5090, str(e))
 
@@ -63,10 +69,17 @@ def _(rid, params: dict, _root=_relay_root) -> dict:
 @method("bot_relay.outbox.drain")
 def _(rid, params: dict, _root=_relay_root) -> dict:
     """Claim every pending cross-connection envelope queued here → ``{envelopes}``; claimed
-    envelopes move to ``claimed/`` atomically so concurrent drains can't double-deliver."""
+    envelopes move to ``claimed/`` atomically so concurrent drains can't double-deliver. Refused
+    like ``roster.sync`` while another Desktop holds the relay lease."""
     try:
-        from bots.relay import claim_pending_envelopes
-        return _ok(rid, {"envelopes": claim_pending_envelopes(_root())})
+        from bots.relay import RelayLeaseHeldError, claim_pending_envelopes, claim_relay_lease
+        root = _root()
+        claim_relay_lease(root, params.get("relay_id"))
+        return _ok(rid, {"envelopes": claim_pending_envelopes(root, params.get("relay_id"))})
+    except RelayLeaseHeldError as e:
+        return _err(rid, 4095, str(e), data={"reason": e.reason})
+    except ValueError as e:
+        return _err(rid, 4000, str(e))
     except Exception as e:
         return _err(rid, 5091, str(e))
 

@@ -1335,6 +1335,28 @@ def _strip_dotted_keys(cfg: dict, dotted_keys: set) -> tuple[dict, set]:
 
 _ENV_REF_RE = re.compile(r"\${([^}]+)}")
 
+# Unset ``${env:...}`` names collected, not logged, by ``defer_unset_env_ref_warnings``.
+_PRE_DOTENV_UNSET_REFS: Optional[set] = None
+
+
+@contextmanager
+def defer_unset_env_ref_warnings():
+    """Collect unset ``${env:...}`` refs instead of logging them, for config reads made before
+    ``load_hermes_dotenv()`` (import-time provider discovery, ``hermes --version``, cron worker
+    pre-scope boot; ). Drops the config cached meanwhile, so the next ``load_config()``
+    re-expands and warns for a ref still unset."""
+    global _PRE_DOTENV_UNSET_REFS
+    prev = _PRE_DOTENV_UNSET_REFS
+    bucket = prev if prev is not None else set()
+    _PRE_DOTENV_UNSET_REFS = bucket
+    try:
+        yield
+    finally:
+        _PRE_DOTENV_UNSET_REFS = prev
+        if prev is None and bucket:
+            with _CONFIG_LOCK:
+                _LOAD_CONFIG_CACHE.clear()
+
 
 def _env_expand_match(m: re.Match) -> str:
     """Expand one ``${VAR}`` (legacy bare name) or ``${env:VAR}`` (Cursor-style SecretRef).
@@ -1357,9 +1379,12 @@ def _env_expand_match(m: re.Match) -> str:
     if val is not None:
         return val
     if inner.startswith("env:"):
-        logger.warning(
-            "Config ref %r: %s is not set (check ~/.hermes/.env); "
-            "keeping the literal placeholder", raw, name)
+        if _PRE_DOTENV_UNSET_REFS is not None:
+            _PRE_DOTENV_UNSET_REFS.add(name)
+        else:
+            logger.warning(
+                "Config ref %r: %s is not set (check ~/.hermes/.env); "
+                "keeping the literal placeholder", raw, name)
     return raw
 
 

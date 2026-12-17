@@ -14,7 +14,7 @@ import itertools
 import json
 from contextlib import contextmanager, nullcontext, suppress
 from contextvars import ContextVar, copy_context
-from functools import wraps
+from functools import partial, wraps
 import logging
 import os
 import re
@@ -1023,6 +1023,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
     def __init__(self, config: PlatformConfig):
         super().__init__(config, Platform.API_SERVER)
         extra = config.extra or {}
+        self._raw_platform_event_routes = extra.get("platform_event_routes")
         self._host, self._port = listen_address(extra)
         self._api_key: str = extra.get("key", _get_scoped_secret("API_SERVER_KEY", ""))
         self._cors_origins: tuple[str, ...] = self._parse_cors_origins(
@@ -1424,8 +1425,33 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             return None
         return runner._authorization_adapter(platform, _api_request_profile.get())
 
-    async def _handle_platform_event_callback(self, request: web.Request) -> web.Response:
-        platform_name = self._normalize_callback_platform(request.match_info.get("platform", ""))
+    def _platform_event_aliases(self, native_paths: set[str]) -> dict[str, str]:
+        """Validate config for exact POST aliases on the default listener."""
+        raw = self._raw_platform_event_routes
+        if raw is None:
+            return {}
+        if not isinstance(raw, dict):
+            raise ValueError("platform_event_routes must map exact paths to platform names")
+        aliases: dict[str, str] = {}
+        for raw_path, raw_platform in raw.items():
+            path = raw_path.strip() if isinstance(raw_path, str) else ""
+            if not re.fullmatch(r"/[A-Za-z0-9][A-Za-z0-9_/-]*", path) or path.endswith("/") or "//" in path:
+                raise ValueError("platform_event_routes contains an invalid exact path")
+            if (path in native_paths or path in {"/api", "/v1", "/p"}
+                    or path.startswith(("/api/", "/v1/", "/p/"))):
+                raise ValueError("platform_event_routes conflicts with a reserved API route")
+            platform = self._normalize_callback_platform(raw_platform) if isinstance(raw_platform, str) else ""
+            if not platform:
+                raise ValueError("platform_event_routes contains an invalid platform name")
+            if path in aliases or platform in aliases.values():
+                raise ValueError("platform_event_routes duplicates an exact path or platform")
+            aliases[path] = platform
+        return aliases
+
+    async def _handle_platform_event_callback(
+        self, request: web.Request, *, alias_platform: str = "",
+    ) -> web.Response:
+        platform_name = alias_platform or self._normalize_callback_platform(request.match_info.get("platform", ""))
         if not platform_name:
             return _error_response("Invalid platform name", 400, code="invalid_platform")
         adapter = self._get_platform_callback_adapter(request, platform_name)
@@ -3840,6 +3866,13 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 "`/platforms resume api_server`.",
                 retryable=False)
             return False
+        routes = self._http_route_table()
+        try:
+            aliases = self._platform_event_aliases({path for _method, path, _handler in routes})
+        except ValueError as exc:
+            logger.error("[%s] Refusing to start: %s", self.name, exc)
+            self._set_fatal_error("api_server_platform_event_routes_invalid", str(exc), retryable=False)
+            return False
         try:
             from gateway.platforms.api_server_config_guard import config_unavailable_middleware
             mws = [mw for mw in (  # the config guard outermost: entering a profile scope reads config
@@ -3849,9 +3882,11 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             assert self._app is not None
             # Native routes + multiplex /p/<profile>/ mirrors (the prefix middleware validates and
             # scopes config/credentials when multiplexing is on).
-            for method, path, handler in self._http_route_table():
+            for method, path, handler in routes:
                 self._app.router.add_route(method, path, handler)
                 self._app.router.add_route(method, f"/p/{{profile}}{path}", handler)
+            for path, platform in aliases.items():
+                self._app.router.add_post(path, partial(self._handle_platform_event_callback, alias_platform=platform))
             # Registered LAST so every native mirror above wins: anything else under /p/<profile>/ is a
             # secondary profile's inbound-port platform (Twilio, LINE, Teams, ...) served on this listener.
             self._app.router.add_route("*", "/p/{profile}/{tail:.*}", self._handle_profile_ingress)

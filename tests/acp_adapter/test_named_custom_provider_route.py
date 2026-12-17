@@ -322,3 +322,34 @@ def test_restore_keeps_a_withheld_bare_custom_row_off_the_same_url_sibling_entry
     assert SessionManager(db=db, agent_factory=None)._restore("withheld") is not None
     assert requested == ["custom"]
     db.close()
+
+
+def test_restore_without_an_endpoint_keeps_a_withheld_bare_custom_row_off_the_sibling_entry(monkeypatch, tmp_path):
+    """With no recorded endpoint, recovery by model must not move a bare ``custom`` row onto another
+    account's entry beside a bare model block that holds its own key."""
+    _patch_resolution(monkeypatch)
+    url = "https://relay.test/v1"
+    config = {"model": {"default": "some-model", "provider": "custom", "base_url": url, "api_key": "own-key-1111"},
+              "providers": {"second": {"name": "Second", "base_url": url, "api_key": "second-key-2222",
+                                       "discover_models": False, "models": {"some-model": {}}}},
+              "agent": {}}
+    monkeypatch.setattr("hermes_cli.config.load_config", lambda *a, **k: config)
+    home = tmp_path / "hh"
+    home.mkdir()
+    (home / "config.yaml").write_text(json.dumps(config), encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+
+    def _resolve(**kwargs):
+        return {"provider": "custom", "api_mode": "chat_completions", "base_url": url,
+                "api_key": "own-key-1111", "credential_pool": None, "command": None, "args": []}
+
+    monkeypatch.setattr("hermes_cli.runtime_provider.resolve_runtime_provider", _resolve)
+    db = open_persistence(profile_scope(home=tmp_path))
+    seed_session(db, "withheld-no-url", "acp", model="some-model",
+                 model_config={"cwd": str(tmp_path), "provider": "custom", "api_mode": "chat_completions"},
+                 cwd=str(tmp_path))
+    seed_messages(db, "withheld-no-url", {"role": "user", "content": "turn 1"})
+    state = SessionManager(db=db, agent_factory=None)._restore("withheld-no-url")
+    assert state is not None
+    assert state.agent.provider_route == "custom"
+    db.close()

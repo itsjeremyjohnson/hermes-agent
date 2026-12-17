@@ -312,6 +312,53 @@ def _normalize_name_filter(value: Any, label: str) -> set[str]:
     return set()
 
 
+def tool_policy(config: dict) -> dict:
+    """Canonical form of a server config's ``tools`` block: what decides which of its tools and generated utility
+    tools register. Equal policies register the same tools from the same server. An absent ``include`` (register
+    everything) differs from ``include: []`` (register nothing)."""
+    tools_filter = (config or {}).get("tools") or {}
+    if not isinstance(tools_filter, dict):
+        tools_filter = {}
+    include = tools_filter.get("include")
+    return {
+        "include": (sorted(_normalize_name_filter(include, "tools.include"))
+                    if isinstance(include, (str, list, tuple, set)) else None),
+        "exclude": sorted(_normalize_name_filter(tools_filter.get("exclude"), "tools.exclude")),
+        "resources": _parse_boolish(tools_filter.get("resources"), default=True),
+        "prompts": _parse_boolish(tools_filter.get("prompts"), default=True),
+    }
+
+
+def profile_acp_mcp_tool_filters(config: dict | None = None) -> dict[str, dict]:
+    """``acp.mcp_tools`` from the profile's config: ``{server: <tools block>}`` for servers the ACP client injects.
+
+    Each value has the shape of ``mcp_servers.<name>.tools`` (``include``/``exclude`` name globs, ``resources``,
+    ``prompts``) and is enforced by the same registration filter, which configured servers already get from
+    ``mcp_servers``. An entry that is not a mapping registers nothing for that server."""
+    if config is None:
+        from hermes_cli.config import load_config  # health: allow PLC0415 -- keep config import lazy
+        config = load_config()
+    declared = ((config or {}).get("acp") or {}).get("mcp_tools")
+    if not isinstance(declared, dict):
+        return {}
+    filters: dict[str, dict] = {}
+    for server, tools_block in declared.items():
+        if isinstance(tools_block, dict):
+            filters[str(server)] = dict(tools_block)
+        else:
+            logger.warning("acp.mcp_tools.%s ignored its value (expected a mapping); registering no tools for it", server)
+            filters[str(server)] = {"include": [], "resources": False, "prompts": False}
+    return filters
+
+
+def apply_acp_mcp_tool_filters(configs: dict[str, dict], config: dict | None = None) -> dict[str, dict]:
+    """Apply the profile's ``acp.mcp_tools`` overrides onto injected ACP MCP server configs (in place and returned)."""
+    for server_name, tools_block in profile_acp_mcp_tool_filters(config).items():
+        if server_name in configs and isinstance(configs[server_name], dict):
+            configs[server_name]["tools"] = tools_block
+    return configs
+
+
 def matches_name_filter(tool_name: str, patterns: set[str]) -> bool:
     """True if ``tool_name`` matches any entry: exact names literally, entries with
     ``*``/``?``/``[`` as case-sensitive globs (same semantics as ``approvals.deny``). Exact
@@ -402,9 +449,9 @@ def _cache_path() -> Path:
     return get_hermes_home() / "cache" / _CACHE_FILENAME
 
 
-def config_fingerprint(config: dict) -> str:
+def _route_payload(config: dict) -> dict:
     tools_filter = config.get("tools") or {}
-    payload = {
+    return {
         "command": config.get("command"),
         "args": config.get("args") or [],
         "url": config.get("url"),
@@ -412,8 +459,26 @@ def config_fingerprint(config: dict) -> str:
         "tools_include": sorted(tools_filter.get("include") or []),
         "tools_exclude": sorted(tools_filter.get("exclude") or []),
     }
+
+
+def _fingerprint(payload: dict) -> str:
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def route_fingerprint(config: dict) -> str:
+    """Stable hash of the connection-defining parts of an MCP server config, the route part of
+    ``handlers._connection_identity``. Utility switches are left out: they belong to each borrower
+    (``handlers.reconcile_adopter_utilities``), not to the shared connection."""
+    return _fingerprint(_route_payload(config))
+
+
+def config_fingerprint(config: dict) -> str:
+    """Schema-cache key: the route plus what decides which tools a cached manifest holds, the tool
+    policy and the ``events`` opt-in. A manifest written under a broad policy (with resource and
+    prompt utility tools) must never serve a narrower one."""
+    return _fingerprint({**_route_payload(config), "tools_policy": tool_policy(config),
+                         "events": _parse_boolish(config.get("events"), default=False)})
 
 
 def _load_all() -> dict[str, Any]:

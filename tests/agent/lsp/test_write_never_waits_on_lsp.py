@@ -30,6 +30,7 @@ def mock_workspace(monkeypatch, tmp_path):
         repo = tmp_path / "repo"
         repo.mkdir()
         (repo / ".git").mkdir()
+        (repo / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
         (repo / "pyproject.toml").write_text("", encoding="utf-8")
         monkeypatch.chdir(str(repo))
         gate = tmp_path / "release-diagnostics"

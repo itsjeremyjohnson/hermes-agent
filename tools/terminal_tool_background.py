@@ -8,7 +8,8 @@ monkeypatch points authoritative.
 import json
 import logging
 import sys
-from typing import Any, List, Optional
+from contextvars import ContextVar
+from typing import Any, Callable, List, Optional
 
 from tools.user_device.routes import current_call
 
@@ -69,6 +70,29 @@ _FINITE_DELIVERY_NOTE = (
     "and output before the run finishes. Do NOT poll it; do other work or end your turn."
 )
 
+# ACP turns (T3, Zed): the adapter never drains process_registry.completion_queue and the client starts
+# no turn from an out-of-turn update, so a completion notice cannot reach the agent. Set per turn by ACP turn runners.
+_ACP_TURN = ContextVar("hermes_acp_turn", default=False)
+
+_ACP_NO_NOTIFY_NOTE = (
+    "This ACP session will NOT be notified when this background process finishes: an ACP client cannot "
+    "receive a completion notice (notify_on_complete / watch_patterns) after the turn ends. Before you "
+    "end your turn, wait for it with process_manage(action='wait', session_id=...), repeating the call "
+    "while it reports the process still running (each wait is capped at the terminal timeout), or poll "
+    "it with process_manage(action='poll', session_id=...). Run work that should outlast this turn as a "
+    "T3 delegate_task (the t3-code MCP tool) instead."
+)
+
+
+def mark_acp_turn() -> Callable[[], None]:
+    """Mark the current context as an ACP turn; returns the teardown that unmarks it."""
+    token = _ACP_TURN.set(True)
+    return lambda: _ACP_TURN.reset(token)
+
+
+def in_acp_turn() -> bool:
+    return _ACP_TURN.get()
+
 # proc_session attribute -> HERMES_SESSION_* env var carrying it.
 _ROUTING_FIELDS = (
     ("watcher_chat_id", "HERMES_SESSION_CHAT_ID"),
@@ -102,7 +126,8 @@ def _stamp_gateway_routing(proc_session, get_session_env) -> None:
 
 
 def _spawn(process_registry, *, env, env_type, command, cwd, effective_task_id, task_id,
-           session_key, effective_pty, persist_on_release: bool = False, allow_cwd_fallback: bool = False):
+           session_key, effective_pty, persist_on_release: bool = False, allow_cwd_fallback: bool = False,
+           private_output: bool = False):
     from tools.user_device.binding import current_process_owner  # health: allow PLC0415 -- breaks circular import with tools.terminal_tool
     # The device environment is shared by a chat and its children, not the owner of their jobs.
     call = current_call.get() if env_type == "device" else None
@@ -115,7 +140,7 @@ def _spawn(process_registry, *, env, env_type, command, cwd, effective_task_id, 
     if env_type == "local":
         return process_registry.spawn_local(
             env_vars=env.env if hasattr(env, 'env') else None, use_pty=effective_pty,
-            restore_login_path=True, **common)
+            restore_login_path=True, **({"private_output": True} if private_output else {}), **common)
     session = process_registry.spawn_via_env(env=env, allow_cwd_fallback=allow_cwd_fallback, **common)
     if call is not None and call.active:
         call.background_id = session.id
@@ -144,11 +169,12 @@ def _apply_async_support(proc_session, result_data, notify_on_complete, watch_pa
         return notify_on_complete, watch_patterns
     # A hosted agent's process is invisible outside its scope, and no notification consumer binds
     # that scope (the gateway watcher and every drain pass over it), so its notice could never land.
-    if async_delivery_supported() and hosted_scope() is None:
+    acp = in_acp_turn()
+    if async_delivery_supported() and hosted_scope() is None and not acp:
         _stamp_gateway_routing(proc_session, get_session_env)
         return notify_on_complete, watch_patterns
     result_data["notify_on_complete"] = False
-    result_data["notify_unsupported"] = _ASYNC_UNSUPPORTED_NOTE
+    result_data["notify_unsupported"] = _ACP_NO_NOTIFY_NOTE if acp else _ASYNC_UNSUPPORTED_NOTE
     logger.info("background proc %s: async delivery unsupported on this "
                 "session; notify_on_complete/watch_patterns disabled", proc_session.id)
     return False, None
@@ -187,6 +213,7 @@ def spawn_background_process(
     pty_disabled_reason: Optional[str],
     heartbeat_seconds: int = 0,
     persist_on_release: bool = False,
+    private_output: bool = False,
     mounted_host: Optional[str] = None,
     auto_backgrounded: bool = False,
 ) -> str:
@@ -213,6 +240,7 @@ def spawn_background_process(
             process_registry, env=env, env_type=env_type, command=command, cwd=effective_cwd,
             effective_task_id=effective_task_id, task_id=task_id, session_key=session_key,
             effective_pty=effective_pty, persist_on_release=persist_on_release,
+            private_output=private_output,
             allow_cwd_fallback=not workdir,  # a named workdir is refused, never swapped for a parent
         )
         result_data = {"output": "Background process started", "session_id": proc_session.id,
@@ -293,6 +321,11 @@ _YIELDED_NOTE = (
     "process_manage(action='poll'|'wait'|'log', session_id=...) to check on this command."
 )
 
+_ACP_YIELDED_NOTE = (
+    "The user sent a message while this command was running, so it was moved to the background WITHOUT "
+    "being killed and is still running. Read the user's message and respond to it. " + _ACP_NO_NOTIFY_NOTE
+)
+
 
 def yield_to_background_handler(
     *, command: str, env_type: str, cwd: Optional[str], effective_task_id: str,
@@ -327,7 +360,7 @@ def _stamp_routing_if_gateway(process_registry, session, session_key) -> None:
     if finite_turn_delivers_completions():
         from gateway.session_finite import hold_for_finite_turn  # health: allow PLC0415 -- lazy like the gateway import above
         hold_for_finite_turn(session)  # the finite stop gate takes it (see _apply_async_support)
-    elif not async_delivery_supported():
+    elif not async_delivery_supported() or in_acp_turn():
         session.notify_on_complete = False
         return
     _stamp_gateway_routing(session, get_session_env)
