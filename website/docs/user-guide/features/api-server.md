@@ -14,6 +14,18 @@ Your agent handles requests with its full toolset (terminal, file operations, we
 Hermes itself needs a configured provider and tool backends for the API server to be useful. A [Nous Portal](./tool-gateway.md) subscription handles both — 300+ models plus web/image/TTS/browser via the Tool Gateway. Run `hermes setup --portal` once before starting the API server and frontends like Open WebUI or LobeChat get a fully tool-equipped backend.
 :::
 
+## Unattended runs
+
+Clients that cannot answer approval prompts can send `X-Hermes-Approvals: unavailable` on `POST /v1/runs`. Under the unattended deny policy, requests that require approval are denied immediately rather than waiting for a response. The header cannot grant approval.
+
+## Platform event aliases
+
+Set `platforms.api_server.extra.platform_event_routes` to map an exact POST
+path such as `/chat-hook` to a platform such as `google_chat`. Aliases are served
+on the default listener. They use the same adapter authentication as
+`/api/platforms/{platform}/events`. Reserved API routes and duplicate mappings
+prevent the API server from starting.
+
 ## Quick Start
 
 ### 1. Enable the API server

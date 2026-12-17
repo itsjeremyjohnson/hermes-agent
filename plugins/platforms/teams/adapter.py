@@ -373,6 +373,11 @@ class TeamsAdapter(BasePlatformAdapter):
         # chat_id → ConversationReference so proactive cards use the right conversation type.
         self._conv_refs: dict[str, Any] = {}
         self._require_mention: bool = self._parse_require_mention(config)
+        words = self._parse_wake_words(config)
+        self._wake_word_re = (
+            re.compile(r"(?<!\w)(?:" + "|".join(re.escape(word) for word in words) + r")(?!\w)", re.IGNORECASE)
+            if words else None
+        )
         # Outbound activity ids (bounded) so require_mention can exempt replies to our own messages.
         self._sent_ids: deque = deque(maxlen=500)
         # prompt id → (command preview, reason) for the resolved card; button data carries only the id,
@@ -389,6 +394,17 @@ class TeamsAdapter(BasePlatformAdapter):
         if isinstance(configured, bool):
             return configured
         return str(configured).strip().lower() not in {"false", "0", "no", "off"}
+
+    @staticmethod
+    def _parse_wake_words(config: PlatformConfig) -> tuple[str, ...]:
+        """Read standalone triggers from TEAMS_WAKE_WORDS or ``config.extra["wake_words"]``."""
+        configured = _extra_or_secret(config.extra, "wake_words", "TEAMS_WAKE_WORDS", "")
+        if isinstance(configured, str):
+            configured = configured.split(",")
+        if not isinstance(configured, (list, tuple)):
+            return ()
+        words = (word.strip().lstrip("@").strip().lower() for word in configured if isinstance(word, str))
+        return tuple(dict.fromkeys(filter(None, words)))
 
     async def connect(self, *, is_reconnect: bool = False) -> bool:
         # Reconnect paths reach here without create_adapter()'s installer — re-run to bind SDK globals.
@@ -513,11 +529,13 @@ class TeamsAdapter(BasePlatformAdapter):
             self._conv_refs[conv_id] = ctx.conversation_ref
         text = activity.text if hasattr(activity, "text") and activity.text else ""
         if self._require_mention and getattr(conv, "conversation_type", None) != "personal":
-            # RSC-delivered history: every channel/groupChat message arrives. Keep the ones that
-            # @mention the bot or reply to one of its own messages; drop the rest BEFORE the
-            # attachment loop so a gated post never downloads anything onto the host.
-            if not self._activity_mentions_bot(activity, bot_ids, text) and getattr(activity, "reply_to_id", None) not in self._sent_ids:
-                logger.debug("[teams] Dropping non-personal message without a bot mention (chat=%s, msg=%s)", conv_id, msg_id)
+            # RSC delivers all channel/groupChat messages. Gate before attachments can be downloaded.
+            if not (
+                self._activity_mentions_bot(activity, bot_ids, text)
+                or getattr(activity, "reply_to_id", None) in self._sent_ids
+                or self._activity_matches_wake_word(text)
+            ):
+                logger.debug("[teams] Dropping unaddressed non-personal message (chat=%s, msg=%s)", conv_id, msg_id)
                 return
         if "<at>" in text:  # strip the <at>BotName</at> tags Teams prepends for @mentions
             text = re.sub(r"<at>[^<]*</at>\s*", "", text).strip()
@@ -552,6 +570,13 @@ class TeamsAdapter(BasePlatformAdapter):
         if not mentions:
             return "<at>" in text
         return any(str(getattr(getattr(e, "mentioned", None), "id", "")) in bot_ids for e in mentions)
+
+    def _activity_matches_wake_word(self, text: str) -> bool:
+        if self._wake_word_re is None:
+            return False
+        # Mention display names are handled separately. Keep surrounding words separate.
+        cleaned = re.sub(r"<at>[^<]*</at>", " ", text)
+        return bool(self._wake_word_re.search(cleaned))
 
     async def _cache_attachment(self, att: Any) -> Optional[tuple]:
         """Download + cache one inbound attachment → ``(path, media_type, kind)`` or ``None``."""

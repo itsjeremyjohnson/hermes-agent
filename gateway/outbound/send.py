@@ -509,6 +509,7 @@ async def _send_via_adapter(platform, pconfig, chat_id, chunk, *, thread_id=None
     if adapter is not None:
         try:
             metadata = {**({"thread_id": thread_id} if thread_id else {}),
+                        **({"explicit_thread_target": True} if thread_id and platform_name == "google_chat" else {}),
                         **({"publish_topic": chat_id} if platform_name == "ntfy" and chat_id else {})} or None
             if media_files:  # always a dict result, returned as-is below
                 make_coro = lambda: _send_live_adapter_media(

@@ -25,6 +25,7 @@ from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionEntry, SessionSource, SessionStore
 from gateway.run_profile_home import completion_event_scope_or_refuse
 from gateway.run_shutdown import _delivery_target_key, _log_suppressed, _notice_target_key, _send_error, _send_failed
+from gateway.run_notifications_api_server import GatewayApiServerDeliveryMixin, _DelegationPersistFailed
 from gateway.run_notifications_update import GatewayUpdateNotificationsMixin
 from gateway.run_notifications_ownership import GatewayNotificationOwnershipMixin, _local_completion_card
 from gateway.run_notifications_restart import GatewayRestartNoticeMixin
@@ -173,7 +174,12 @@ def _watch_notification_metadata(evt: dict, source) -> dict[str, Any]:
     return metadata
 
 
-class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotificationOwnershipMixin, GatewayRestartNoticeMixin):
+class GatewayNotificationsMixin(
+    GatewayUpdateNotificationsMixin,
+    GatewayNotificationOwnershipMixin,
+    GatewayRestartNoticeMixin,
+    GatewayApiServerDeliveryMixin,
+):
     """Process/completion/update notifications, media delivery and async-delegation delivery for GatewayRunner."""
 
     # Coalescing keys: process completions (short-window fan-in) and async delegations (+ parent session).
@@ -767,68 +773,6 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                 return a
         return None
 
-    async def _self_post_api_server(self, adapter, synth_text: str, raw_sid: str, evt: dict) -> bool:
-        """Deliver to a non-push (api_server) session by raw session id.
-
-        Async-delegation completions are persisted as a durable delivery row — after the parent
-        turn's event.complete the CLIENT owns the next turn on this stateless surface, so never
-        self-post them as a new role=user prompt. Other watch events wake the session via self-post.
-        """
-        from gateway.wake import deliver_wake, persist_delegation_delivery
-        scope = contextlib.nullcontext()
-        if evt.get("type") == "async_delegation":
-            info = "Async delegation completion — persisting delivery row for api_server session %s (no wake turn)"
-            fail = "Async delegation delivery persist failed for session %s: %s"
-            deliver = lambda: persist_delegation_delivery(adapter, text=synth_text, session_id=raw_sid, evt=evt)
-        else:
-            info = "Watch pattern notification — waking api_server session %s via self-post"
-            fail = "Watch notification self-post wake failed for session %s: %s"
-            from agent.notification_presentation import diagnostic_process_event
-            try:
-                served = await asyncio.to_thread(self._served_api_server_wake_profile, evt, raw_sid)
-            except LookupError as e:
-                logger.warning(fail, raw_sid, e)
-                return False
-            if served:
-                # The wake runs in the OWNING profile's scope, in-process (see ``deliver_wake``):
-                # the raw event carries no profile, so a completion scope was never installed.
-                from gateway.run import _async_profile_runtime_scope
-                source = SessionSource(platform=Platform.API_SERVER, chat_id=raw_sid, profile=served)
-                scope = _async_profile_runtime_scope(self._resolve_profile_home_for_source(source))
-            deliver = lambda: deliver_wake(adapter, text=_mark_internal_notification(synth_text), session_id=raw_sid, profile=served,
-                notification_category="diagnostic" if diagnostic_process_event(evt) else "result")
-        try:
-            logger.info(info, raw_sid)
-            async with scope:
-                await deliver()
-            return True
-        except Exception as e:
-            logger.warning(fail, raw_sid, e)
-            return False
-
-    def _served_api_server_wake_profile(self, evt: dict, raw_sid: str) -> Optional[str]:
-        """The served (non-primary) profile whose own session store holds *raw_sid*, else ``None``
-        (the default profile's HTTP self-post). Blocking: reads served ``state.db`` files.
-
-        A served profile's ``api_server`` turn binds the RAW session id as its session key, so its
-        completion event names no profile: the only ownership proof is the served profile's own
-        store, exactly the rung the Kanban notifier applies. An event whose source DOES name a
-        served profile (structured key / persisted origin) must be owned by that profile or it
-        raises ``LookupError`` — never a wake in the default profile's store.
-        """
-        if not getattr(self.config, "multiplex_profiles", False):
-            return None
-        from gateway.run import _multiplex_profile_homes
-        from gateway.wake import session_owned_by_profile
-        primary = getattr(self, "_primary_profile_name", None) or "default"
-        hinted = str(getattr(self._build_process_event_source(evt), "profile", None) or "").strip()
-        if hinted and hinted != primary:
-            if session_owned_by_profile(self.config, hinted, raw_sid):
-                return hinted
-            raise LookupError(f"session is not in served profile {hinted!r}'s own store")
-        return next((name for name, _home in _multiplex_profile_homes(self.config)
-                     if name != primary and session_owned_by_profile(self.config, name, raw_sid)), None)
-
     def _resolve_injection_adapter(self, platform_name: str, source=None):
         """Adapter for a synthetic-event platform: alias-aware transport resolver first (one
         Platform.RELAY adapter fronts N logical platforms; native wins), literal ``p.value`` scan as
@@ -910,7 +854,8 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             if raw_sid:
                 adapter = self.adapters.get(Platform.API_SERVER)
                 if adapter is not None and not adapter_supports_push(adapter):
-                    return await self._self_post_api_server(adapter, synth_text, raw_sid, evt)
+                    return await self._self_post_api_server(
+                        adapter, synth_text, raw_sid, evt, raise_failure=raise_not_accepted)
                 logger.debug(
                     "Deferring watch notification for raw session %s: no api_server adapter to self-post through",
                     raw_sid,
@@ -933,7 +878,8 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             # Non-push adapter (api_server): its chat_id IS the raw session id, so handle_message would
             # key the wake under a build_session_key() that never matches — self-post instead.
             raw_sid = str(evt.get("origin_session_id") or "").strip() or str(source.chat_id or "")
-            return await self._self_post_api_server(adapter, synth_text, raw_sid, evt)
+            return await self._self_post_api_server(
+                adapter, synth_text, raw_sid, evt, raise_failure=raise_not_accepted)
         try:
             synth_text = _mark_internal_notification(synth_text)
             metadata = _watch_notification_metadata(evt, source)
@@ -1095,14 +1041,16 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         return verdict, parent_session_id, target_session_id or parent_session_id
 
     @staticmethod
-    def _settle_durable_claim(kind: str, delegation_id: str, claim_id: str) -> None:
-        """Best-effort ``drop``/``release`` of a durable completion claim."""
+    def _settle_durable_claim(kind: str, delegation_id: str, claim_id: str, **reason) -> bool:
+        """Best-effort ``drop``/``release``/``defer``/``complete`` of a durable completion claim;
+        True when the ledger took it."""
         fn_name, fail_msg = _DURABLE_CLAIM_OPS[kind]
         try:
             import tools.async_delegation as _ad
-            getattr(_ad, fn_name)(delegation_id, claim_id)
+            return bool(getattr(_ad, fn_name)(delegation_id, claim_id))
         except Exception:
             logger.log(logging.WARNING if kind == "complete" else logging.DEBUG, fail_msg, exc_info=True)
+            return False
 
     async def _completion_delivery_ready(self, evt: dict) -> bool:
         """Unavailable owners/transports must not spend a durable delivery attempt."""
@@ -1233,21 +1181,6 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             return contextlib.nullcontext()  # already inside this profile's scope
         return _async_profile_runtime_scope(profile_home)
 
-    @contextlib.asynccontextmanager
-    async def _served_api_server_event_scope(self, evt: dict, raw_sid: str):
-        """Scope of the served profile whose own store holds a raw api_server session (its events name no
-        profile), else the launch profile's, as for any unrouted event."""
-        from gateway.run import _async_profile_runtime_scope
-        from tui_gateway.launch_profile_policy import async_launch_profile_scope_if_multiplexed
-        served = await asyncio.to_thread(self._served_api_server_wake_profile, evt, raw_sid)
-        if served:
-            source = SessionSource(platform=Platform.API_SERVER, chat_id=raw_sid, profile=served)
-            scope = _async_profile_runtime_scope(self._resolve_profile_home_for_source(source))
-        else:
-            scope = async_launch_profile_scope_if_multiplexed()
-        async with scope:
-            yield
-
     async def _deliver_completion_notification(
         self, synth_text: str, evt: dict, *, sibling_claims=(),
     ) -> Optional[bool]:
@@ -1277,6 +1210,8 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         identity = self._completion_delivery_identity(evt)
         claim = self._CompletionClaim()
         accepted = identity_claimed = refused = False
+        settle, on_dropped = "", None
+        delegation_id = str(evt.get("delegation_id") or "")
         try:
             claim = await self._preflight_completion_delivery(evt)
             if not claim.proceed:
@@ -1312,16 +1247,29 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             # not yet proven) is refunded and never drops a completion the owner will take later.
             refused = not exc.permanent
             return False
+        except _DelegationPersistFailed as failure:
+            if failure.cause == "turn_lease":
+                settle, on_dropped = self._defer_for_turn_lease(delegation_id, failure.session_id, evt)
+                return None if settle == "drop" else False
+            logger.warning("Async delegation delivery persist failed for session %s: %s",
+                           failure.session_id, failure.error)
+            return False
         finally:
             if identity_claimed and not accepted:
                 with self._completion_delivery_lock:
                     self._completion_deliveries_inflight.discard(identity)
-            operation = "complete" if accepted else "defer" if refused or claim.defer else "release"
-            if claim.claim_id:
-                self._settle_durable_claim(operation, claim.delegation_id, claim.claim_id)
+            operation = settle or ("complete" if accepted else "defer" if refused or claim.defer else "release")
+            settled = not claim.claim_id or self._settle_durable_claim(operation, claim.delegation_id, claim.claim_id)
+            if on_dropped and settled:
+                on_dropped()  # warn only once the ledger holds the drop
+            deferred = self._lease_deferrals().pop(delegation_id, None) if operation != "defer" else None
+            if deferred and accepted:
+                logger.info("Async delegation %s delivered after %d turn-lease deferral(s)", delegation_id, deferred[0])
+            # An expired primary drops alone: each sibling is retried and gets its own age check.
+            sibling_operation = "defer" if settle == "drop" else operation
             for sibling, claim_id in sibling_claims:
                 if claim_id:
-                    self._settle_durable_claim(operation, sibling["delegation_id"], claim_id)
+                    self._settle_durable_claim(sibling_operation, sibling["delegation_id"], claim_id)
             if accepted and sibling_claims:
                 self._record_coalesced_completion_siblings([event for event, _claim_id in sibling_claims])
 

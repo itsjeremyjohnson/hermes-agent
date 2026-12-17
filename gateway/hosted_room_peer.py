@@ -334,15 +334,19 @@ def served_room_link_endpoint(target_profile: str) -> dict[str, Any]:
 
 @lru_cache(maxsize=16)
 def _room_link_url_from_config(home: str) -> str | None:
-    """Read the restart-scoped user setting without polling config on probes."""
+    """Read the restart-scoped user setting without polling config on probes. Another home's config is
+    expanded in that home's own env scope: a named profile's request falls back to the root's endpoint,
+    and the root's refs must not resolve against the named profile's ``.env``."""
     from gateway.config import load_gateway_config
+    from hermes_cli.config_effective import profile_env_scope
     from hermes_constants import get_hermes_home, reset_hermes_home_override, set_hermes_home_override
     if str(get_hermes_home()) == home:
         value = load_gateway_config().room_link_url
     else:
         token = set_hermes_home_override(home)
         try:
-            value = load_gateway_config().room_link_url
+            with profile_env_scope(Path(home)):
+                value = load_gateway_config().room_link_url
         finally:
             reset_hermes_home_override(token)
     return value.strip() if isinstance(value, str) and value.strip() else None
