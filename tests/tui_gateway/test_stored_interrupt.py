@@ -29,6 +29,7 @@ assert request("session.interrupt", profile="worker", stored_session_id=stored)[
 """
     result = subprocess.run(
         [sys.executable, "-B", "-c", code], capture_output=True, text=True, timeout=30,
+        check=False,
         cwd=Path(__file__).resolve().parents[2],
         env={**os.environ, "HOME": str(tmp_path), "HERMES_HOME": str(home)},
     )

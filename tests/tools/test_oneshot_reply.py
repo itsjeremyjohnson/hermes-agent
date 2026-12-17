@@ -44,6 +44,7 @@ print(result)
 """
     run = subprocess.run(
         [sys.executable, "-B", "-c", program, str(released)],
+        check=False,
         cwd=Path(__file__).resolve().parents[2], timeout=20, capture_output=True, text=True,
         env={**os.environ, "HERMES_HOME": str(home), "HOME": str(tmp_path), "TMPDIR": str(tmp_path)},
     )
@@ -101,6 +102,7 @@ assert value not in output
 """
     run = subprocess.run(
         [sys.executable, "-B", "-c", program],
+        check=False,
         cwd=Path(__file__).resolve().parents[2], timeout=20, capture_output=True, text=True,
         env={**os.environ, "HERMES_HOME": str(home), "HOME": str(tmp_path), "TMPDIR": str(tmp_path)},
     )

@@ -120,6 +120,7 @@ finally:
         try:
             result = subprocess.run(
                 [sys.executable, "-B", "-c", program, f"http://127.0.0.1:{server.server_port}/v1", str(fast), str(slow)],
+                check=False,
                 cwd=Path(__file__).resolve().parents[2], timeout=25, capture_output=True, text=True,
                 env={**os.environ, "HOME": str(tmp_path), "HERMES_HOME": str(home)},
             )

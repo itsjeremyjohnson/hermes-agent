@@ -104,7 +104,7 @@ class TestSubprocessEnvironment:
         probe = ("import os, browser_harness.helpers as h, browser_harness.run, browser_harness.admin as a\n"
                  "from browser_harness import _ipc\n"
                  "print(os.environ['BU_NAME'], h.NAME, a.NAME, _ipc.owner(), h._shares_parents_owner())")
-        out = subprocess.run([sys.executable, "-c", probe], env=env, capture_output=True, text=True, timeout=60)
+        out = subprocess.run([sys.executable, "-c", probe], env=env, capture_output=True, text=True, timeout=60, check=False)
         assert out.stdout.split() == ["review_named", "review_named", "review_named", "hermes", "False"], out.stderr
 
     def test_subprocess_env_replaces_parent_python_import_paths(self, monkeypatch):

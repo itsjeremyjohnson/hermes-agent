@@ -74,7 +74,6 @@ async def test_chat_group_policy_only_admits_the_configured_space():
         received.append((event.source.chat_id, event.source.user_id, event.text))
         if event.text == "accepted":
             accepted.set()
-        return None
 
     adapter.set_message_handler(handler)
     for space, user, text in (("other", "alice", "wrong space"), ("allowed", "other", "wrong sender"),

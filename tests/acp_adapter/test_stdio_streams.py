@@ -18,6 +18,7 @@ def test_acp_stdio_guard_rejects_regular_file_and_accepts_devnull(tmp_path):
     with reg_out.open("wb") as fh:
         proc = subprocess.run(
             [sys.executable, "-c", code],
+            check=False,
             stdin=subprocess.DEVNULL,
             stdout=fh,
             stderr=subprocess.PIPE,
@@ -30,9 +31,9 @@ def test_acp_stdio_guard_rejects_regular_file_and_accepts_devnull(tmp_path):
 
     proc_ok = subprocess.run(
         [sys.executable, "-c", code],
+        check=False,
         stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        capture_output=True,
         env=env,
         text=True,
         timeout=30,

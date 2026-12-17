@@ -855,7 +855,6 @@ class TestSend:
 
         async def handler(event):
             received.set_result((event.reply_to_message_id, event.reply_to_text))
-            return None
 
         receiving.set_message_handler(handler)
         await receiving.dispatch_http_event({

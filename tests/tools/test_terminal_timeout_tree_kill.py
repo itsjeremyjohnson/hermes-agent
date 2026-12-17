@@ -93,7 +93,7 @@ def test_timeout_leaves_no_live_descendant(tmp_path, mode, timeout):
 def test_backstop_before_the_spawn_returns_kills_the_command_at_once(tmp_path, monkeypatch):
     """The hard deadline fired while the spawn was still in progress: the call returns the timeout,
     and the command is killed as soon as it exists rather than after its own timeout."""
-    import tools.environments.base as base
+    from tools.environments import base
 
     monkeypatch.setattr(base, "_EXECUTE_WAIT_BOUND_GRACE_S", 0.5)
     marker = f"HERMES_TEST_0068_{uuid.uuid4().hex}"

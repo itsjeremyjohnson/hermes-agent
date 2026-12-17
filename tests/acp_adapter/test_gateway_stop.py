@@ -47,7 +47,7 @@ if __name__ == "__main__":
 @pytest.mark.parametrize("mode", ["stop", "pending", "hangup"])
 def test_termination_only_cancels_the_submitted_turn(mode):
     child = subprocess.run([sys.executable, "-m", "tests.acp_adapter.test_gateway_stop", mode],
-                           capture_output=True, text=True, timeout=12)
+                           capture_output=True, text=True, timeout=12, check=False)
     assert child.returncode == -(signal.SIGHUP if mode == "hangup" else signal.SIGTERM), child.stderr
     assert [json.loads(line) for line in child.stdout.splitlines()] == ([] if mode == "hangup" else [
         ["prompt.cancel", {"session_id": "first", "admission_id": "mine"}]])
