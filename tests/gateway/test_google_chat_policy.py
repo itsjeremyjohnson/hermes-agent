@@ -280,3 +280,22 @@ def test_pairing_email_grants_require_the_full_address(tmp_path, monkeypatch):
     assert not runner._is_user_authorized_for_source(source, allow_adapter_delegation=False)
     monkeypatch.setenv("GATEWAY_ALLOWED_USERS", "reader7@example.test")
     assert runner._is_user_authorized_for_source(source, allow_adapter_delegation=False)
+
+
+def test_disabled_space_denies_listed_sender_even_with_open_policy_and_global_allow_all(tmp_path, monkeypatch):
+    _clear_gchat_authz_env(monkeypatch)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("GATEWAY_ALLOW_ALL_USERS", "true")
+    runner, adapter = _runner_with_gchat(tmp_path, {
+        "group_policy": "open",
+        "require_mention": False,
+        "groups": {"spaces/closed": {"enabled": False, "users": ["users/reader"]}},
+    })
+    space = {"name": "spaces/closed", "type": "SPACE"}
+    message = {"sender": {"name": "users/reader", "type": "HUMAN"}, "text": "Example"}
+    source = _gchat_source(adapter, space["name"], "users/reader")
+
+    intake = adapter._should_accept_inbound(message, space)
+    live = runner._is_user_authorized_for_source(source, allow_adapter_delegation=True)
+    replay = runner._is_user_authorized_for_source(source, allow_adapter_delegation=False)
+    assert (intake, live, replay) == (False, False, False)

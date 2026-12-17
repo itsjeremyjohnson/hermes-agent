@@ -247,9 +247,9 @@ class GoogleChatAccessMixin:
     def _is_group_allowed(self, chat_id: str) -> bool:
         if self._group_policy == "disabled":
             return False
-        if self._group_policy != "allowlist":
-            return True
         entry = self._group_entry(chat_id)
+        if self._group_policy != "allowlist":
+            return entry is None or entry.get("enabled", True)
         return bool(entry and entry.get("enabled"))
 
     def _is_group_sender_allowed(self, chat_id: str, sender_id: str) -> bool:

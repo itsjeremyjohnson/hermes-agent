@@ -690,10 +690,12 @@ class GatewayAuthorizationMixin:
             if not source.chat_id:
                 return False
             if group_policy == "open":
-                # Under ``open``, only an exact-cased space carrying a non-empty sender allowlist is gated here.
+                # An explicit space denial overrides the global allow-all fallback.
                 group_entry = getattr(adapter, "_group_entry", None)
                 entry = group_entry(source.chat_id) if callable(group_entry) else None
-                if not (isinstance(entry, dict) and entry.get("enabled", True) and entry.get("allow_from")):
+                if isinstance(entry, dict) and not entry.get("enabled", True):
+                    return False
+                if not (isinstance(entry, dict) and entry.get("allow_from")):
                     return None
             is_group_allowed = getattr(adapter, "_is_group_allowed", None)
             group_sender_matches = getattr(adapter, "_group_sender_matches", None)
