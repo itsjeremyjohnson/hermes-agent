@@ -629,7 +629,10 @@ method("session.compress", params=SessionCompressParams, result=SessionCompressR
 # ── interrupt / steer / redirect ──────────────────────────────────────────────────────────────
 
 
-class SessionInterruptParams(SessionParams):
+class SessionInterruptParams(ProfileParams):
+    session_id: str | None = None
+    #: A legacy caller may name the stored id instead, with an explicit profile.
+    stored_session_id: str | None = None
     expected_hosted_task_id: str | None = None  # only interrupt if this hosted task is the running one
     #: The caller pauses the turn and continues it itself (a hidden ``prompt.submit``): its ``message.complete``
     #: says ``paused``. A plain interrupt (the user's Stop) for the same turn wins.

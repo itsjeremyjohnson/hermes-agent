@@ -530,9 +530,9 @@ def _profile_configured_cwd(profile_home: Path | None) -> str | None:
         return None
     try:
         with contextlib.suppress(Exception):
-            from hermes_cli.config_effective import load_user_config_effective
+            from hermes_cli.config_effective import load_profile_config_effective
             p = Path(profile_home) / "config.yaml"
-            return _configured_cwd_from_cfg(load_user_config_effective(p)) if config_exists(p) else None
+            return _configured_cwd_from_cfg(load_profile_config_effective(p.parent)) if config_exists(p) else None
     except ConfigBackendUnavailable as exc:  # a SystemExit: the agent build reports it; the cwd is a hint
         logger.warning("terminal.cwd of %s unavailable: %s", profile_home, exc.code)
     return None

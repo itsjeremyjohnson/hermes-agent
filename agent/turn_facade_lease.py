@@ -396,6 +396,13 @@ def admit_durable_turn_lease(
             # A child reserved only its identity for transcript readers. Its first turn must
             # still persist constructor config (including lineage) and the completed prompt.
             agent._session_db_created = True
+        if store is not None and durable:
+            from tools.bot_mode_dm_reply import deliver_pending
+
+            try:
+                reload_needed = bool(deliver_pending(store, session_id, holder)) or reload_needed
+            except (OSError, ValueError):
+                logger.warning("Could not load pending message_agent replies", exc_info=True)
         # Reload only a transcript that may exist: callers may seed a fresh id in memory before its
         # row is written, and reloading an absent row would erase that seed. An unknown row still
         # reads the transcript after a wait and adopts it only if it returns rows; that read

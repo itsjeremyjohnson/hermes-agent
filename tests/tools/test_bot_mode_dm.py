@@ -248,9 +248,10 @@ class _FakeAuthority:
     """The target profile's canonical ``bot_relay.deliver`` door: one admission per
     envelope id, exact retries inspect it, a changed payload conflicts."""
 
-    def __init__(self):
+    def __init__(self, initial_status="queued"):
         self.calls = []
         self.records = {}
+        self.initial_status = initial_status
 
     def __call__(self, home, params):
         from tools import bot_live_delivery as live
@@ -259,7 +260,7 @@ class _FakeAuthority:
         record = self.records.get(params["id"])
         if record is None:
             record = self.records[params["id"]] = dict(
-                status="queued", delivery_id=params["id"], profile_home=str(Path(home).resolve()),
+                status=self.initial_status, delivery_id=params["id"], profile_home=str(Path(home).resolve()),
                 session_id="local-bot", message=params["message"], admission_id="adm-" + params["id"][:8],
                 reply="")
             with live._locked(home) as root:
@@ -278,7 +279,7 @@ class _FakeAuthority:
             live._write(root / f"{delivery_id}.json", record)
 
 
-def _canonical_target(monkeypatch, *targets: Path) -> _FakeAuthority:
+def _canonical_target(monkeypatch, *targets: Path, initial_status="queued") -> _FakeAuthority:
     """Every ``targets`` profile home has a ready authority (its Bot Chat is admitted canonically);
     any other home has none, so a DM there falls through to the runner hand-off."""
     from tools import bot_live_delivery as live
@@ -293,7 +294,7 @@ def _canonical_target(monkeypatch, *targets: Path) -> _FakeAuthority:
                     lease_id="authority-1", live_session_id="local-bot")
 
     monkeypatch.setattr(live, "find_canonical_live_owner", owner_of)
-    authority = _FakeAuthority()
+    authority = _FakeAuthority(initial_status)
     monkeypatch.setattr(live, "authority_delivery", authority)
     return authority
 
@@ -1386,41 +1387,3 @@ def test_live_owner_ack_carries_the_poll_return_path_when_session_cannot_receive
     assert result["process_id"] == "proc_np2"
     assert result["reply_delivery"] == "poll"
     assert "proc_np2" in result["detail"]
-
-
-def test_poll_reply_is_persisted_as_a_delivery_row_when_the_runner_exits(tmp_path, monkeypatch):
-    """#101142 durable leg: with no completion notification the sender may end its turn without
-    polling; the tracked runner's exit must still land the reply in the sender's session transcript
-    as a DELIVERY row (``display_kind=process_complete``), so nothing is silently lost."""
-    import tools.terminal_tool as terminal_tool_module
-    from tools.process_registry import process_registry
-
-    reply = json.dumps({"status": "settled", "reply": "PAYLOAD_SENTINEL_42", "delivery_id": "d1"})
-    procs = []
-
-    def fake_terminal_tool(command, **kw):
-        popen = subprocess.Popen([sys.executable, "-c", f"import json; print({reply!r})"],
-                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        procs.append(process_registry.adopt_local(popen, command=command, cwd=str(tmp_path), notify_on_complete=False))
-        return json.dumps({"output": "Background process started", "session_id": procs[-1].id,
-                           "notify_on_complete": False})
-
-    monkeypatch.setattr(terminal_tool_module, "terminal_tool", fake_terminal_tool)
-    home = _managed_home(tmp_path, teammates=("researcher",))
-    _canonical_target(monkeypatch, home / "profiles" / "researcher")
-    agent = _FakeAgent(home, title="Bot Chat")
-    rows = []
-    agent.persistence.messages = SimpleNamespace(
-        append=lambda session_id, message: rows.append((session_id, message)) or 1)
-
-    result = json.loads(bot_mode_dm.message_agent_tool(target="researcher", message="hi", agent=agent))
-    assert result["reply_delivery"] == "poll"
-    deadline = time.monotonic() + 10
-    while not rows and time.monotonic() < deadline:
-        time.sleep(0.05)
-    assert len(rows) == 1
-    session_id, message = rows[0]
-    assert (session_id, message.role) == ("sess-1", "user")
-    assert message.display_kind == "process_complete"
-    assert "PAYLOAD_SENTINEL_42" in message.content
-    assert procs[0].id in message.content

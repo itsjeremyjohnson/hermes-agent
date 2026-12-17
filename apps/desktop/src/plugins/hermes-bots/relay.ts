@@ -54,6 +54,8 @@ interface RelayLifecycle {
   drainTimer: null | ReturnType<typeof setInterval>
   pushDebounceTimer: null | ReturnType<typeof setTimeout>
   pushUnsub: (() => void) | null
+  /** `gateway.ready` subscription that forgets legacy detection on reconnect. */
+  readyUnsub: (() => void) | null
   rosterBusy: boolean
   /** Invalidates pending roster reads when the relay stops or restarts. */
   rosterGeneration: number
@@ -69,10 +71,97 @@ const relay: RelayLifecycle = {
   drainTimer: null,
   pushDebounceTimer: null,
   pushUnsub: null,
+  readyUnsub: null,
   rosterBusy: false,
   rosterGeneration: 0,
   rosterClearedFor: null,
   rosterTimer: null
+}
+
+// Each gateway lets one Desktop at a time sync its roster and drain its outbox
+// (tools/bot_relay.py claim_relay_lease): roster rows carry THIS Desktop's
+// connection ids, so a second Desktop writing the same gateway relabelled every
+// row each minute. The id persists across restarts so a relaunched Desktop keeps
+// its own lease instead of waiting it out. A gateway leased to another Desktop
+// rejects both calls, and the loops skip it like an older backend.
+const RELAY_ID_STORAGE_KEY = 'hermes-bots:relay-id'
+let relayIdCache = ''
+
+function relayId(): string {
+  if (relayIdCache) {
+    return relayIdCache
+  }
+
+  try {
+    relayIdCache = localStorage.getItem(RELAY_ID_STORAGE_KEY) || ''
+  } catch {
+    // No storage in this context: the id lives for the process only.
+  }
+
+  if (!relayIdCache) {
+    relayIdCache = crypto.randomUUID()
+
+    try {
+      localStorage.setItem(RELAY_ID_STORAGE_KEY, relayIdCache)
+    } catch {
+      // Same as above.
+    }
+  }
+
+  return relayIdCache
+}
+
+// Gateways released before the lease (v0.22.2 and older) declare these params
+// with no `relay_id` and answer 4000 for the unknown field before the handler
+// runs, so the Desktop would skip them entirely. Only that exact rejection marks
+// the connection legacy: lease contention (4095) and a refused id stay errors,
+// or a second Desktop would bypass the lease by dropping its id. The mark lasts
+// only for that socket: every new socket, including one to a restarted or
+// upgraded backend, opens with `gateway.ready`, which clears it so the next call
+// probes with the id again. Otherwise two Desktops that met the old gateway would
+// share the empty legacy owner on the upgraded one.
+const legacyRelayConnections = new Set<string>()
+
+function forgetLegacyRelayConnection(event?: { connectionId?: string }) {
+  const id = String(event?.connectionId || '').trim()
+
+  if (id) {
+    legacyRelayConnections.delete(id)
+  } else {
+    // An untagged ready (local/legacy primary) may be any route's backend.
+    legacyRelayConnections.clear()
+  }
+}
+
+function isUnknownRelayIdRejection(error: unknown, method: string): boolean {
+  const { code, message } = (error ?? {}) as { code?: unknown; message?: unknown }
+
+  return code === 4000 && typeof message === 'string' && message.startsWith(`invalid params for ${method}: relay_id: `)
+}
+
+/** A lease-carrying relay RPC: sends `relay_id`, except to a gateway that
+ *  rejected the field as unknown, which is retried once without it and
+ *  remembered until that connection next reports `gateway.ready`. */
+async function requestLeased<T>(
+  connection: RelayConnection,
+  method: 'bot_relay.outbox.drain' | 'bot_relay.roster.sync',
+  params: Record<string, unknown> = {}
+): Promise<T> {
+  if (legacyRelayConnections.has(connection.id)) {
+    return host.requestProfile<T>(connection.route, method, params)
+  }
+
+  try {
+    return await host.requestProfile<T>(connection.route, method, { ...params, relay_id: relayId() })
+  } catch (error) {
+    if (!isUnknownRelayIdRejection(error, method)) {
+      throw error
+    }
+
+    legacyRelayConnections.add(connection.id)
+
+    return host.requestProfile<T>(connection.route, method, params)
+  }
 }
 
 // Relay-route socket retention (#93594): connection id → release fn. While
@@ -434,7 +523,7 @@ async function syncRelayRosters() {
             }
 
             try {
-              await host.requestProfile(connection.route, 'bot_relay.roster.sync', { agents: [] })
+              await requestLeased(connection, 'bot_relay.roster.sync', { agents: [] })
 
               return true
             } catch {
@@ -510,11 +599,9 @@ async function syncRelayRosters() {
         }
 
         try {
-          await host.requestProfile(connection.route, 'bot_relay.roster.sync', {
-            agents: others
-          })
+          await requestLeased(connection, 'bot_relay.roster.sync', { agents: others })
         } catch {
-          // Older backend without the relay RPCs — skip this connection.
+          // Older backend without the relay RPCs, or another Desktop relays here — skip this connection.
         }
       })
     )
@@ -579,11 +666,7 @@ async function drainRelayOutboxes() {
       }
 
       try {
-        const res = await host.requestProfile<{ envelopes?: RelayEnvelope[] }>(
-          sender.route,
-          'bot_relay.outbox.drain',
-          {}
-        )
+        const res = await requestLeased<{ envelopes?: RelayEnvelope[] }>(sender, 'bot_relay.outbox.drain')
 
         const pending = pendingRelaysFor(sender)
 
@@ -598,7 +681,7 @@ async function drainRelayOutboxes() {
           queued.push({ envelope, sender })
         }
       } catch {
-        // Older backend without the relay RPCs — skip this connection.
+        // Older backend without the relay RPCs, or another Desktop relays here — skip this connection.
       }
     }
 
@@ -824,6 +907,10 @@ export function startBotRelay() {
   // those shells still open a socket from the interval. A signaled event
   // names its connection when the renderer stamped one; an untagged event
   // (local/legacy primary) may belong to any route.
+  if (relay.readyUnsub === null && typeof host.onEvent === 'function') {
+    relay.readyUnsub = host.onEvent('gateway.ready', forgetLegacyRelayConnection)
+  }
+
   if (relay.pushUnsub === null && typeof host.onEvent === 'function') {
     relay.pushUnsub = host.onEvent('bot_relay.outbox.pending', event => {
       noteRelayOutboxWork(event)
@@ -843,6 +930,8 @@ export function stopBotRelay() {
   // Queued deliveries check `disposed` before they run; forget the lane tails
   // so a restart starts every target fresh instead of behind stale chains.
   relayLanes.clear()
+  // An updated gateway accepts relay_id again; re-detect on the next start.
+  legacyRelayConnections.clear()
   // Unpin every relay-retained socket (#93594): with the relay stopped the
   // pooled entries return to dispose-at-refcount-0 semantics.
   releaseRelayRetention()
@@ -862,13 +951,17 @@ export function stopBotRelay() {
     relay.pushDebounceTimer = null
   }
 
-  if (relay.pushUnsub !== null) {
-    try {
-      relay.pushUnsub()
-    } catch {
-      // Disposer from an older shell shape — never break teardown.
-    }
+  for (const key of ['pushUnsub', 'readyUnsub'] as const) {
+    const unsub = relay[key]
 
-    relay.pushUnsub = null
+    if (unsub !== null) {
+      try {
+        unsub()
+      } catch {
+        // Disposer from an older shell shape — never break teardown.
+      }
+
+      relay[key] = null
+    }
   }
 }
